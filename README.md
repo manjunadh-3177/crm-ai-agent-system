@@ -1,4 +1,4 @@
-# Acufy CRM
+# AI-Powered CRM Platform
 
 [![CI](https://github.com/manjunadh-3177/crm-ai-agent-system/actions/workflows/ci.yml/badge.svg)](https://github.com/manjunadh-3177/crm-ai-agent-system/actions/workflows/ci.yml)
 
@@ -8,7 +8,7 @@ An AI-augmented CRM where a multi-agent system does the busywork of sales follow
 
 Sales reps spend a large share of their time on low-judgment, repetitive work around every deal: qualifying new leads, researching contacts before outreach, drafting follow-up emails, noticing deals that have gone quiet, and scheduling next steps. This work is easy to defer or forget, and quality depends heavily on individual rep discipline — leads go cold and deals stall silently.
 
-Acufy CRM automates that judgment layer directly on top of CRM events, instead of just being a system of record:
+This platform automates that judgment layer directly on top of CRM events, instead of just being a system of record:
 
 - A new lead is created → a qualifier agent scores it, a research agent gathers context, a nurturer agent drafts a personalized outreach email.
 - A deal goes quiet → a watch agent flags it, an orchestrator agent decides the next action, a scheduler agent proposes a meeting slot and creates a task.
