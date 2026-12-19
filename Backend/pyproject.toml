@@ -3,7 +3,7 @@ name = "acufy-crm-backend"
 version = "1.0.0"
 description = "Multi-tenant CRM API with AI agents and human approval"
 requires-python = ">=3.12"
-license = { text = "Proprietary" }
+license = "LicenseRef-Proprietary"
 
 dependencies = [
     "alembic>=1.14.0,<2.0.0",
@@ -34,7 +34,7 @@ dev = [
 ]
 
 [build-system]
-requires = ["setuptools>=75.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
