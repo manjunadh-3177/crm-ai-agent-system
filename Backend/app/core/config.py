@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Self
+from urllib.parse import urlsplit
 
 from pydantic import PostgresDsn, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -91,8 +92,11 @@ class Settings(BaseSettings):
             problems.append("AUTH_DISABLED must be false")
         if not self.auth0_domain or not self.auth0_audience:
             problems.append("AUTH0_DOMAIN and AUTH0_AUDIENCE are required")
-        if self.app_secret_key.get_secret_value() == INSECURE_SECRET_KEY:
-            problems.append("APP_SECRET_KEY must be set to a unique random value")
+        secret = self.app_secret_key.get_secret_value()
+        if secret == INSECURE_SECRET_KEY or len(secret) < 32:
+            problems.append("APP_SECRET_KEY must be a unique random value of at least 32 characters")
+        if urlsplit(self.public_app_url).hostname in {None, "localhost", "127.0.0.1"}:
+            problems.append("PUBLIC_APP_URL must be the public address, because unsubscribe links use it")
         if problems:
             raise ValueError("Unsafe production configuration: " + "; ".join(problems))
         return self

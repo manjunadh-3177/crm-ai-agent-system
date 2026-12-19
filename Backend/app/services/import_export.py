@@ -13,7 +13,7 @@ from uuid import UUID
 from fastapi import HTTPException, UploadFile, status
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -134,6 +134,22 @@ def suggest_column_map(headers: list[str], spec: _ImportSpec) -> dict[str, str]:
     return mapping
 
 
+def check_csv(
+    content: bytes, *, entity: str, column_map: dict[str, str] | None = None
+) -> tuple[list[Row], dict[str, str]]:
+    """Read a file and decide which column fills which field. Raises when the file cannot be imported."""
+    spec = _SPECS[entity]
+    headers, rows = _read_csv(content)
+    mapping = _check_mapping(column_map, headers, spec) if column_map else suggest_column_map(headers, spec)
+    for options in spec.required:
+        if not any(option in mapping for option in options):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"The file needs a column for {' or '.join(options).replace('_', ' ')}.",
+            )
+    return rows, mapping
+
+
 async def run_import(
     db: AsyncSession,
     *,
@@ -145,15 +161,7 @@ async def run_import(
 ) -> ImportResultResponse:
     """Import every valid row. A bad row is reported and does not stop the others."""
     spec = _SPECS[entity]
-    headers, rows = _read_csv(content)
-    mapping = _check_mapping(column_map, headers, spec) if column_map else suggest_column_map(headers, spec)
-    for options in spec.required:
-        if not any(option in mapping for option in options):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"The file needs a column for {' or '.join(options).replace('_', ' ')}.",
-            )
-
+    rows, mapping = check_csv(content, entity=entity, column_map=column_map)
     column = getattr(spec.model, spec.unique_field)
     seen = set(await db.scalars(select(func.lower(column)).where(spec.model.team_id == team_id)))
     create: Callable[[Row], Awaitable[None]] = _Creator(db, spec, team_id=team_id, actor_id=actor_id).create
@@ -180,6 +188,9 @@ async def run_import(
             except IntegrityError:
                 failed += 1
                 message = "This row conflicts with an existing record."
+            except DataError:
+                failed += 1
+                message = "This row has characters that cannot be saved."
         if message and len(errors) < MAX_REPORTED_ERRORS:
             errors.append(ImportRowError(row_number=number, message=message, row=raw_row))
 
@@ -252,7 +263,9 @@ class _Creator:
 def _read_csv(content: bytes) -> tuple[list[str], list[Row]]:
     try:
         text = content.decode("utf-8-sig")
-        reader = csv.DictReader(io.StringIO(text, newline=""))
+        # Spreadsheets write semicolons or tabs in some languages.
+        delimiter = max(",;\t", key=text.partition("\n")[0].count)
+        reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delimiter)
         headers = [header for header in (reader.fieldnames or []) if header and header.strip()]
         if not headers:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="The file has no header row.")

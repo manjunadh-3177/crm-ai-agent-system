@@ -138,3 +138,10 @@ async def make_workspace(database: str, monkeypatch: pytest.MonkeyPatch) -> Asyn
 async def workspace(make_workspace) -> Workspace:
     """One workspace with an admin."""
     return await make_workspace()
+
+
+@pytest.fixture
+async def anonymous() -> AsyncIterator[httpx.AsyncClient]:
+    """A client that is not signed in."""
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        yield client

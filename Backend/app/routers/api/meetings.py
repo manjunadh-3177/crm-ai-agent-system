@@ -75,7 +75,7 @@ async def delete_meeting(meeting_id: UUID, db: Db, auth: CurrentUser) -> None:
     await meetings.delete_meeting(db, meeting_id, team_id=auth.team_id, actor_id=auth.user_id)
 
 
-@router.get("/{meeting_id}/ics")
+@router.get("/{meeting_id}/ics", response_class=Response, responses={200: {"content": {"text/calendar": {}}}})
 async def get_ics(meeting_id: UUID, db: Db, auth: CurrentUser) -> Response:
     """Return a calendar file for the meeting."""
     return Response(

@@ -115,7 +115,7 @@ Tests that need a database use `acufycrm_test` and are skipped if it is missing.
 
 **SMS.** Set `SMS_PROVIDER=twilio` and the `TWILIO_*` values, then run `python -m scripts.configure_twilio_webhook`. Incoming texts are checked against Twilio's signature, and STOP withdraws consent.
 
-**Production.** `APP_ENV=production` refuses to start with sign-in disabled, without Auth0, or with the default secret key. Put a TLS proxy in front of the frontend container, and set strong database credentials before the first start.
+**Production.** `APP_ENV=production` refuses to start with sign-in disabled, without Auth0, with the default secret key, or without your public address in `PUBLIC_APP_URL`. Put a TLS proxy in front of the frontend container, and set strong database credentials before the first start.
 
 ## Known limits
 
@@ -124,4 +124,5 @@ Tests that need a database use `acufycrm_test` and are skipped if it is missing.
 - Adding a person does not send them an email, so tell them to sign in. An address that already has an account, even in another workspace, cannot be added.
 - Booking a meeting adds it to the CRM calendar only. It does not sync with Google or Outlook; a calendar file can be downloaded.
 - Lists are loaded in full and paged in the browser, which suits teams with thousands of records, not hundreds of thousands.
+- Only AI calls have a limit, per team and day. Set a general request limit in the proxy.
 - pgvector is available in the database image but is not used yet.

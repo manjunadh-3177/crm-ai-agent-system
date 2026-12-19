@@ -8,9 +8,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.agents.proposal import write_proposal
-from app.models import Document
+from app.models import Deal, Document
 from app.services.audit import log_audit
 from app.services.deals import get_deal_or_404
+from app.services.lookups import require_in_team
 
 
 async def generate_proposal(
@@ -49,6 +50,7 @@ async def generate_proposal(
 
 async def list_proposals(db: AsyncSession, *, deal_id: UUID, team_id: UUID) -> list[Document]:
     """Return a deal's proposals, newest first."""
+    await require_in_team(db, Deal, deal_id, team_id=team_id)
     result = await db.execute(
         select(Document)
         .where(Document.team_id == team_id, Document.deal_id == deal_id, Document.document_type == "proposal")

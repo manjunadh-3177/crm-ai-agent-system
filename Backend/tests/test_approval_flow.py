@@ -3,14 +3,20 @@
 import base64
 import hashlib
 import hmac
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import pytest
 from pydantic import SecretStr
+from sqlalchemy import update
 
 from app.ai.compliance import build_unsubscribe_url
 from app.core.config import get_settings
+from app.core.db import tenant_session
+from app.models import AgentApproval
+from app.services import approvals, delivery
 
 
 async def _only_approval(workspace):
@@ -47,6 +53,45 @@ async def test_approving_twice_sends_once(workspace) -> None:
     await workspace.call("POST", f"/approvals/{approval['id']}/approve")
     await workspace.call("POST", f"/approvals/{approval['id']}/approve", expect=409)
     await workspace.call("POST", f"/approvals/{approval['id']}/retry", expect=409)
+    assert len(await workspace.call("GET", "/emails")) == 1
+
+
+async def test_interrupted_delivery_is_reported_and_not_sent_again_by_itself(
+    workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Killed(BaseException):
+        """The process dies while the provider is being called."""
+
+    class DyingProvider:
+        async def send_email(self, **_kwargs: object) -> None:
+            raise Killed
+
+    await workspace.add_contact()
+    approval = await _only_approval(workspace)
+    path = f"/approvals/{approval['id']}"
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, "get_email_provider", DyingProvider)
+        patch.setattr(approvals, "dispatch_job", AsyncMock())  # Deliver below instead of in the background.
+        await workspace.call("POST", f"{path}/approve")
+        async with tenant_session(workspace.team_id) as db:
+            with pytest.raises(Killed):
+                await delivery.deliver_approval(db, approval_id=UUID(approval["id"]), team_id=workspace.team_id)
+
+    async with tenant_session(workspace.team_id) as db:
+        again = await delivery.deliver_approval(db, approval_id=UUID(approval["id"]), team_id=workspace.team_id)
+        assert again["status"] == "skipped"
+        long_ago = datetime.now(UTC) - timedelta(days=1)
+        await db.execute(
+            update(AgentApproval).where(AgentApproval.id == UUID(approval["id"])).values(updated_at=long_ago)
+        )
+        await db.commit()
+    await delivery.fail_stuck_deliveries()
+    [item] = await workspace.call("GET", "/approvals/history")
+    assert item["execution_status"] == "failed"
+    assert "may already have been sent" in item["execution_detail"]
+    assert await workspace.call("GET", "/emails") == []
+
+    await workspace.call("POST", f"{path}/retry")
     assert len(await workspace.call("GET", "/emails")) == 1
 
 

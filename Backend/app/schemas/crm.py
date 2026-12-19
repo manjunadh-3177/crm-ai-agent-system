@@ -1,6 +1,6 @@
 """Schemas for CRM APIs."""
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Annotated, Any, ClassVar, Literal, Self
 from uuid import UUID
@@ -56,6 +56,9 @@ def _check_clock(value: str) -> str:
 Trimmed = StringConstraints(strip_whitespace=True, min_length=1)
 Timezone = Annotated[str, AfterValidator(_check_timezone)]
 ClockTime = Annotated[str, AfterValidator(_check_clock)]
+# PostgreSQL accepts dates that Python cannot read back, which would break every list they appear in.
+Moment = Annotated[AwareDatetime, Field(ge=datetime(2000, 1, 1, tzinfo=UTC), lt=datetime(2100, 1, 1, tzinfo=UTC))]
+CalendarDate = Annotated[date, Field(ge=date(2000, 1, 1), lt=date(2100, 1, 1))]
 PhoneNumber = Annotated[str, AfterValidator(normalize_phone)]
 Currency = Annotated[str, StringConstraints(strip_whitespace=True, to_upper=True, pattern=r"^[A-Za-z]{3}$")]
 Money = Annotated[Decimal, Field(ge=0, max_digits=12, decimal_places=2)]
@@ -325,7 +328,7 @@ class DealCreate(BaseModel):
     amount: Money | None = None
     currency: Currency = "USD"
     probability: int | None = Field(default=None, ge=0, le=100)
-    expected_close_date: date | None = None
+    expected_close_date: CalendarDate | None = None
     owner_user_id: UUID | None = None
     stage_id: UUID
     contact_id: UUID | None = None
@@ -345,7 +348,7 @@ class DealUpdate(PatchSchema):
     amount: Money | None = None
     currency: Currency | None = None
     probability: int | None = Field(default=None, ge=0, le=100)
-    expected_close_date: date | None = None
+    expected_close_date: CalendarDate | None = None
     owner_user_id: UUID | None = None
     stage_id: UUID | None = None
     contact_id: UUID | None = None
@@ -464,8 +467,8 @@ class MeetingRead(ORMBaseSchema):
 class MeetingCreate(BaseModel):
     title: Annotated[str, Trimmed] = Field(max_length=255)
     description: str | None = Field(default=None, max_length=2000)
-    starts_at: AwareDatetime
-    ends_at: AwareDatetime
+    starts_at: Moment
+    ends_at: Moment
     timezone: Timezone = "UTC"
     location: str | None = Field(default=None, max_length=500)
     meeting_type: MeetingType = "internal"
@@ -480,8 +483,8 @@ class MeetingUpdate(PatchSchema):
 
     title: Annotated[str, Trimmed] | None = Field(default=None, max_length=255)
     description: str | None = Field(default=None, max_length=2000)
-    starts_at: AwareDatetime | None = None
-    ends_at: AwareDatetime | None = None
+    starts_at: Moment | None = None
+    ends_at: Moment | None = None
     timezone: Timezone | None = None
     location: str | None = Field(default=None, max_length=500)
     meeting_type: MeetingType | None = None
@@ -527,7 +530,7 @@ class TaskRead(ORMBaseSchema):
 class TaskCreate(BaseModel):
     title: Annotated[str, Trimmed] = Field(max_length=255)
     description: str | None = Field(default=None, max_length=2000)
-    due_at: AwareDatetime | None = None
+    due_at: Moment | None = None
     priority: TaskPriority = "med"
     status: TaskStatus = "open"
     contact_id: UUID | None = None
@@ -541,7 +544,7 @@ class TaskUpdate(PatchSchema):
 
     title: Annotated[str, Trimmed] | None = Field(default=None, max_length=255)
     description: str | None = Field(default=None, max_length=2000)
-    due_at: AwareDatetime | None = None
+    due_at: Moment | None = None
     priority: TaskPriority | None = None
     status: TaskStatus | None = None
     contact_id: UUID | None = None

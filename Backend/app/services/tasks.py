@@ -57,13 +57,16 @@ async def get_my_tasks(db: AsyncSession, *, team_id: UUID, user_id: str, limit: 
     return list(result.scalars())
 
 
-async def get_task_or_404(db: AsyncSession, task_id: UUID, *, team_id: UUID) -> Task:
+async def get_task_or_404(db: AsyncSession, task_id: UUID, *, team_id: UUID, lock: bool = False) -> Task:
     """Return a task or raise 404."""
-    task = await db.scalar(
+    query = (
         _detail_query()
         .where(Task.id == task_id, Task.team_id == team_id)
         .execution_options(populate_existing=True)
     )
+    if lock:
+        query = query.with_for_update(of=Task)
+    task = await db.scalar(query)
     if task is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
     return task
@@ -150,7 +153,7 @@ async def update_task(
     actor_id: str | None = None,
 ) -> Task:
     """Change a task."""
-    task = await get_task_or_404(db, task_id, team_id=team_id)
+    task = await get_task_or_404(db, task_id, team_id=team_id, lock=True)
     changes = payload.model_dump(exclude_unset=True)
     await require_links_in_team(
         db,
@@ -173,7 +176,7 @@ async def update_task(
 
 async def mark_done(db: AsyncSession, task_id: UUID, *, team_id: UUID, actor_id: str | None = None) -> Task:
     """Complete a task. Completing it twice has no further effect."""
-    task = await get_task_or_404(db, task_id, team_id=team_id)
+    task = await get_task_or_404(db, task_id, team_id=team_id, lock=True)
     if task.status == "done":
         return task
     return await update_task(db, task_id, TaskUpdate(status="done"), team_id=team_id, actor_id=actor_id)
@@ -181,7 +184,7 @@ async def mark_done(db: AsyncSession, task_id: UUID, *, team_id: UUID, actor_id:
 
 async def delete_task(db: AsyncSession, task_id: UUID, *, team_id: UUID, actor_id: str | None = None) -> None:
     """Delete a task."""
-    task = await get_task_or_404(db, task_id, team_id=team_id)
+    task = await get_task_or_404(db, task_id, team_id=team_id, lock=True)
     await _audit(db, task, "task.deleted", actor_id=actor_id)
     await db.delete(task)
     await db.commit()

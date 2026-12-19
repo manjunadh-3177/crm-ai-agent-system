@@ -55,12 +55,19 @@ async def get_upcoming_meetings(db: AsyncSession, *, team_id: UUID, limit: int =
     return list(result.scalars())
 
 
-async def get_meeting_or_404(db: AsyncSession, meeting_id: UUID, *, team_id: UUID) -> Meeting:
-    meeting = await db.scalar(
+async def get_meeting_or_404(db: AsyncSession, meeting_id: UUID, *, team_id: UUID, lock: bool = False) -> Meeting:
+    """Return the record with its related records, freshly loaded.
+
+    Lock it before changing it, so that two changes at the same moment do not undo each other.
+    """
+    query = (
         _detail_query()
         .where(Meeting.id == meeting_id, Meeting.team_id == team_id)
         .execution_options(populate_existing=True)
     )
+    if lock:
+        query = query.with_for_update(of=Meeting)
+    meeting = await db.scalar(query)
     if meeting is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Meeting not found.")
     return meeting
@@ -103,7 +110,7 @@ async def update_meeting(
     actor_id: str | None = None,
 ) -> Meeting:
     """Change a meeting."""
-    meeting = await get_meeting_or_404(db, meeting_id, team_id=team_id)
+    meeting = await get_meeting_or_404(db, meeting_id, team_id=team_id, lock=True)
     changes = payload.model_dump(exclude_unset=True)
     _check_times(changes.get("starts_at", meeting.starts_at), changes.get("ends_at", meeting.ends_at))
     await require_links_in_team(
@@ -149,7 +156,7 @@ async def cancel_meeting(
 async def _close(
     db: AsyncSession, meeting_id: UUID, new_status: str, *, team_id: UUID, actor_id: str | None
 ) -> Meeting:
-    meeting = await get_meeting_or_404(db, meeting_id, team_id=team_id)
+    meeting = await get_meeting_or_404(db, meeting_id, team_id=team_id, lock=True)
     if meeting.status != "scheduled":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"This meeting is already {meeting.status}.")
     meeting.status = new_status
@@ -165,7 +172,7 @@ async def delete_meeting(
     db: AsyncSession, meeting_id: UUID, *, team_id: UUID, actor_id: str | None = None
 ) -> None:
     """Delete a meeting."""
-    meeting = await get_meeting_or_404(db, meeting_id, team_id=team_id)
+    meeting = await get_meeting_or_404(db, meeting_id, team_id=team_id, lock=True)
     await _audit(db, meeting, "meeting.deleted", actor_id=actor_id)
     await db.delete(meeting)
     await db.commit()
@@ -174,7 +181,7 @@ async def delete_meeting(
 
 async def generate_ics(db: AsyncSession, meeting_id: UUID, *, team_id: UUID) -> bytes:
     """Return the meeting as an iCalendar file."""
-    meeting = await get_meeting_or_404(db, meeting_id, team_id=team_id)
+    meeting = await get_meeting_or_404(db, meeting_id, team_id=team_id, lock=True)
     event = Event()
     event.add("uid", f"{meeting.id}@acufy-crm")
     event.add("summary", meeting.title)

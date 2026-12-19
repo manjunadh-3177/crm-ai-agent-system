@@ -115,7 +115,7 @@ def _check_settings(action_type: str, settings: dict[str, Any]) -> None:
     missing = [name for name in _REQUIRED_SETTINGS[action_type] if not str(settings.get(name) or "").strip()]
     if missing:
         raise HTTPException(
-            status_code=422,
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"This action needs: {', '.join(name.replace('_', ' ') for name in missing)}.",
         )
 

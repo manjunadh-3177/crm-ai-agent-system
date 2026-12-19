@@ -8,6 +8,7 @@ import pytest
 from app.services.phone import normalize_phone
 from app.services.scheduling import (
     Availability,
+    _candidate_starts,
     parse_blocked_days,
     parse_clock,
     parse_weekdays,
@@ -38,6 +39,22 @@ def test_availability_uses_local_time_and_never_crosses_midnight() -> None:
 
     late = Availability(timezone=ZoneInfo("UTC"), start=time(9), end=time(23, 59))
     assert not _accepts(late, monday.replace(hour=23, minute=30))
+
+
+@pytest.mark.parametrize("zone", ["America/New_York", "Europe/London", "Asia/Kolkata", "Pacific/Chatham", "UTC"])
+@pytest.mark.parametrize("now", [datetime(2027, 3, 11, 3, tzinfo=UTC), datetime(2027, 10, 28, 3, tzinfo=UTC)])
+def test_suggestions_keep_office_hours_when_clocks_change(zone, now) -> None:
+    office = Availability(timezone=ZoneInfo(zone))
+    half_hour = timedelta(minutes=30)
+    starts = [start for start in _candidate_starts(office, now) if office.accepts(start, start + half_hour)]
+    assert starts == sorted(set(starts))
+    by_day: dict[date, list[time]] = {}
+    for start in starts:
+        local = start.astimezone(office.timezone)
+        by_day.setdefault(local.date(), []).append(local.time())
+    full_days = [times for times in by_day.values() if times[0] == time(9)]
+    assert len(full_days) >= 4
+    assert all(len(times) == 16 and times[-1] == time(16, 30) for times in full_days)
 
 
 @pytest.mark.parametrize("value", ["(415) 555-0100", "+1 415 555 0100", "001 415 555 0100", "14155550100"])

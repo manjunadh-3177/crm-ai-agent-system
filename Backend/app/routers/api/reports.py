@@ -1,11 +1,9 @@
 """Report routes."""
 
-from datetime import date
-
 from fastapi import APIRouter
 
 from app.routers.deps import Db, Manager
-from app.schemas.crm import ReportsPerformanceRead, ReportsPipelineRead, ReportsSummaryRead
+from app.schemas.crm import CalendarDate, ReportsPerformanceRead, ReportsPipelineRead, ReportsSummaryRead
 from app.services import analytics
 from app.services.analytics import ReportPeriod
 
@@ -17,8 +15,8 @@ async def get_summary(
     db: Db,
     auth: Manager,
     period: ReportPeriod = "this_month",
-    start_date: date | None = None,
-    end_date: date | None = None,
+    start_date: CalendarDate | None = None,
+    end_date: CalendarDate | None = None,
 ) -> ReportsSummaryRead:
     """Return headline numbers."""
     return await analytics.get_reports_summary(
@@ -31,8 +29,8 @@ async def get_pipeline(
     db: Db,
     auth: Manager,
     period: ReportPeriod = "this_month",
-    start_date: date | None = None,
-    end_date: date | None = None,
+    start_date: CalendarDate | None = None,
+    end_date: CalendarDate | None = None,
 ) -> ReportsPipelineRead:
     """Return the value of each stage."""
     return await analytics.get_reports_pipeline(
@@ -45,8 +43,8 @@ async def get_performance(
     db: Db,
     auth: Manager,
     period: ReportPeriod = "this_month",
-    start_date: date | None = None,
-    end_date: date | None = None,
+    start_date: CalendarDate | None = None,
+    end_date: CalendarDate | None = None,
 ) -> ReportsPerformanceRead:
     """Return work finished in the period."""
     return await analytics.get_reports_performance(

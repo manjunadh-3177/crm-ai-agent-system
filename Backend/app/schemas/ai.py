@@ -4,9 +4,9 @@ from datetime import date, datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator
 
-from app.schemas.crm import Timezone
+from app.schemas.crm import Moment, Timezone
 
 
 class LeadSummaryRequest(BaseModel):
@@ -240,7 +240,7 @@ class SchedulerBookRequest(BaseModel):
 
     contact_id: UUID | None = None
     deal_id: UUID | None = None
-    starts_at: AwareDatetime
+    starts_at: Moment
     duration_minutes: int = Field(default=30, ge=15, le=120)
     timezone: Timezone = "UTC"
 

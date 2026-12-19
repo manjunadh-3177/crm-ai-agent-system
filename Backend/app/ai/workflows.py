@@ -122,10 +122,16 @@ async def run_workflow(
     try:
         with trace(workflow, team_id=team_id, metadata={"trigger": trigger, "run_id": str(run_id)}):
             outcome = await _RUNNERS[workflow](_Context(db, run, team_id, trigger, actor_id, intent), entity_id)
+    except HTTPException as exc:
+        # Usually the record was deleted before its workflow started.
+        logger.info("Workflow %s stopped: %s", workflow, exc.detail)
+        await db.rollback()
+        error = str(exc.detail)
+        outcome = Outcome(result=f"Stopped: {error}", steps=[])
     except Exception as exc:
         logger.exception("Workflow %s failed", workflow)
         await db.rollback()
-        error = exc.detail if isinstance(exc, HTTPException) else type(exc).__name__
+        error = type(exc).__name__
         outcome = Outcome(result="The workflow failed. Details are in the server logs.", steps=[])
 
     run = await db.get_one(AgentRun, run_id, populate_existing=True, with_for_update=True)
@@ -133,7 +139,7 @@ async def run_workflow(
     if error is not None:
         run.status = "failed"
         run.error = error
-        run.result = outcome.result
+        run.result = outcome.result[:255]
     else:
         run.steps = outcome.steps
         run.records_affected = outcome.records_affected

@@ -84,24 +84,28 @@ async def csv_import_job(
     from app.services.notifications import create_notification
 
     async with tenant_session(UUID(team_id), actor_id) as db:
-        result = await run_import(
-            db,
-            entity=entity,
-            content=base64.b64decode(content_b64),
-            team_id=UUID(team_id),
-            actor_id=actor_id,
-            column_map=column_map,
-        )
+        try:
+            result = await run_import(
+                db,
+                entity=entity,
+                content=base64.b64decode(content_b64),
+                team_id=UUID(team_id),
+                actor_id=actor_id,
+                column_map=column_map,
+            )
+        except Exception:
+            logger.exception("Import of %s failed", entity)
+            await db.rollback()
+            status, title = "failed", "Import failed"
+            message = f"No {entity} were imported. Please try again."
+        else:
+            status, title = "completed", "Import finished"
+            message = f"{result.created} {entity} created, {result.skipped} skipped, {result.failed} failed."
         await create_notification(
-            db,
-            team_id=UUID(team_id),
-            user_id=actor_id,
-            type="import.completed",
-            title="Import finished",
-            message=f"{result.created} {entity} created, {result.skipped} skipped, {result.failed} failed.",
+            db, team_id=UUID(team_id), user_id=actor_id, type=f"import.{status}", title=title, message=message
         )
         await db.commit()
-        return {"status": "completed", "created": result.created, "skipped": result.skipped, "failed": result.failed}
+        return {"status": status, "message": message}
 
 
 async def daily_sweep(_ctx: dict[str, Any]) -> dict[str, Any]:

@@ -19,7 +19,7 @@ ExportEntity = Literal["contacts", "accounts", "products", "deals"]
 _COLUMN_MAP = TypeAdapter(dict[str, str])
 
 
-@router.get("/export/{entity}.csv")
+@router.get("/export/{entity}.csv", response_class=Response, responses={200: {"content": {"text/csv": {}}}})
 async def get_export(entity: ExportEntity, db: Db, auth: CurrentUser) -> Response:
     """Download records as CSV."""
     content = await import_export.export_csv(db, entity, team_id=auth.team_id, actor_id=auth.user_id)
@@ -50,6 +50,7 @@ async def post_import(
     content = await import_export.read_upload(file)
     mapping = _parse_column_map(column_map)
     if len(content) >= IMPORT_QUEUE_THRESHOLD_BYTES:
+        import_export.check_csv(content, entity=entity, column_map=mapping)
         await dispatch_job(
             "csv_import_job",
             team_id=str(auth.team_id),

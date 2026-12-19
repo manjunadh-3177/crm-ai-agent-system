@@ -128,7 +128,11 @@ function LineItems({ deal }: { deal: Deal }) {
   return (
     <Card title="Line items">
       {deal.line_items.length === 0 ? (
-        <Empty>No products yet. Their total becomes the deal amount.</Empty>
+        <Empty>
+          {deal.amount === null
+            ? 'No products yet. Their total becomes the deal amount.'
+            : 'No products yet. The amount you entered for the deal stays as it is.'}
+        </Empty>
       ) : (
         <ul className="list">
           {deal.line_items.map((item) => (

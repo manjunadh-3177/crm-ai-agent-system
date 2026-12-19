@@ -52,13 +52,19 @@ async def list_deals(db: AsyncSession, *, team_id: UUID) -> list[Deal]:
     return list(result.scalars())
 
 
-async def get_deal_or_404(db: AsyncSession, deal_id: UUID, *, team_id: UUID) -> Deal:
-    """Return a deal with its related records, freshly loaded."""
-    deal = await db.scalar(
+async def get_deal_or_404(db: AsyncSession, deal_id: UUID, *, team_id: UUID, lock: bool = False) -> Deal:
+    """Return the record with its related records, freshly loaded.
+
+    Lock it before changing it, so that two changes at the same moment do not undo each other.
+    """
+    query = (
         _detail_query()
         .where(Deal.id == deal_id, Deal.team_id == team_id)
         .execution_options(populate_existing=True)
     )
+    if lock:
+        query = query.with_for_update(of=Deal)
+    deal = await db.scalar(query)
     if deal is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Deal not found.")
     return deal
@@ -104,7 +110,7 @@ async def update_deal(
     actor_id: str | None = None,
 ) -> Deal:
     """Change a deal. Moving it to another stage here has the same effects as ``update_deal_stage``."""
-    deal = await get_deal_or_404(db, deal_id, team_id=team_id)
+    deal = await get_deal_or_404(db, deal_id, team_id=team_id, lock=True)
     changes = payload.model_dump(exclude_unset=True)
     if changes.get("contact_id", deal.contact_id) is None and changes.get("account_id", deal.account_id) is None:
         raise HTTPException(
@@ -170,6 +176,8 @@ async def bulk_update_deal_stage(
         select(Deal)
         .options(selectinload(Deal.stage))
         .where(Deal.team_id == team_id, Deal.id.in_(payload.ids), Deal.stage_id != stage.id)
+        .order_by(Deal.id)
+        .with_for_update(of=Deal)
     )
     deals = list(result.scalars())
     for deal in deals:
@@ -182,7 +190,7 @@ async def bulk_update_deal_stage(
 
 async def delete_deal(db: AsyncSession, deal_id: UUID, *, team_id: UUID, actor_id: str | None = None) -> None:
     """Delete a deal with its line items and stakeholders."""
-    deal = await get_deal_or_404(db, deal_id, team_id=team_id)
+    deal = await get_deal_or_404(db, deal_id, team_id=team_id, lock=True)
     await _audit(db, deal, "deal.deleted", actor_id=actor_id, name=deal.name)
     await db.delete(deal)
     await db.commit()
@@ -274,7 +282,7 @@ async def add_deal_line_item(
     actor_id: str | None = None,
 ) -> Deal:
     """Attach a product to a deal."""
-    deal = await get_deal_or_404(db, deal_id, team_id=team_id)
+    deal = await get_deal_or_404(db, deal_id, team_id=team_id, lock=True)
     product = await require_in_team(db, Product, payload.product_id, team_id=team_id)
     unit_price = payload.unit_price if payload.unit_price is not None else product.price
     currency = product.currency
@@ -328,7 +336,7 @@ async def update_deal_line_item(
     actor_id: str | None = None,
 ) -> Deal:
     """Update quantity or price on a deal line item."""
-    deal = await get_deal_or_404(db, deal_id, team_id=team_id)
+    deal = await get_deal_or_404(db, deal_id, team_id=team_id, lock=True)
     line_item = next((item for item in deal.line_items if item.id == line_item_id), None)
     if line_item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Line item not found.")
@@ -369,7 +377,7 @@ async def remove_deal_line_item(
     actor_id: str | None = None,
 ) -> Deal:
     """Remove a product from a deal."""
-    deal = await get_deal_or_404(db, deal_id, team_id=team_id)
+    deal = await get_deal_or_404(db, deal_id, team_id=team_id, lock=True)
     line_item = next((item for item in deal.line_items if item.id == line_item_id), None)
     if line_item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Line item not found.")
@@ -419,7 +427,7 @@ async def create_deal_stakeholder(
     actor_id: str | None = None,
 ) -> DealContactRole:
     """Attach a contact to an account-linked deal as a stakeholder."""
-    deal = await get_deal_or_404(db, deal_id, team_id=team_id)
+    deal = await get_deal_or_404(db, deal_id, team_id=team_id, lock=True)
     await _validate_deal_stakeholder_payload(db, deal, payload.contact_id, team_id=team_id)
 
     existing = await _get_stakeholder_by_contact(db, deal_id=deal.id, contact_id=payload.contact_id, team_id=team_id)
