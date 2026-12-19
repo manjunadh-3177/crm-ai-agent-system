@@ -2,32 +2,41 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, status
 
-from app.core.auth import AuthContext, get_auth_context
-from app.core.db import get_db
-from app.schemas.crm import AccountDetailRead, AccountRead
-from app.services.accounts import get_account_detail_or_404
-from app.services.accounts import list_accounts as list_accounts_service
+from app.models import Account
+from app.routers.deps import CurrentUser, Db
+from app.schemas.crm import AccountCreate, AccountDetailRead, AccountRead, AccountUpdate
+from app.services import accounts
 
-router = APIRouter(tags=["accounts"])
+router = APIRouter(prefix="/accounts", tags=["accounts"])
 
 
-@router.get("/accounts", response_model=list[AccountRead])
-async def list_accounts(
-    db: AsyncSession = Depends(get_db),
-    auth: AuthContext = Depends(get_auth_context),
-) -> list[AccountRead]:
+@router.get("", response_model=list[AccountRead])
+async def get_accounts(db: Db, auth: CurrentUser) -> list[Account]:
     """Return all accounts."""
-    return await list_accounts_service(db, team_id=auth.team_id)
+    return await accounts.list_accounts(db, team_id=auth.team_id)
 
 
-@router.get("/accounts/{account_id}", response_model=AccountDetailRead)
-async def get_account_detail(
-    account_id: UUID,
-    db: AsyncSession = Depends(get_db),
-    auth: AuthContext = Depends(get_auth_context),
-) -> AccountDetailRead:
-    """Return a team-scoped 360-degree account view."""
-    return await get_account_detail_or_404(db, account_id, team_id=auth.team_id)
+@router.post("", response_model=AccountRead, status_code=status.HTTP_201_CREATED)
+async def post_account(payload: AccountCreate, db: Db, auth: CurrentUser) -> Account:
+    """Create an account."""
+    return await accounts.create_account(db, payload, team_id=auth.team_id, actor_id=auth.user_id)
+
+
+@router.get("/{account_id}", response_model=AccountDetailRead)
+async def get_account(account_id: UUID, db: Db, auth: CurrentUser) -> AccountDetailRead:
+    """Return an account with its people, deals and totals."""
+    return await accounts.get_account_detail(db, account_id, team_id=auth.team_id)
+
+
+@router.patch("/{account_id}", response_model=AccountRead)
+async def patch_account(account_id: UUID, payload: AccountUpdate, db: Db, auth: CurrentUser) -> Account:
+    """Change an account."""
+    return await accounts.update_account(db, account_id, payload, team_id=auth.team_id, actor_id=auth.user_id)
+
+
+@router.delete("/{account_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_account(account_id: UUID, db: Db, auth: CurrentUser) -> None:
+    """Delete an account."""
+    await accounts.delete_account(db, account_id, team_id=auth.team_id, actor_id=auth.user_id)

@@ -1,284 +1,300 @@
+"""Starter data for a workspace."""
+
+from __future__ import annotations
+
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_settings
+from app.ai.agents.deal_coach import assess_deal
+from app.ai.agents.lead_intelligence import score_contact
+from app.ai.agents.outreach import template_draft
 from app.models import (
     Account,
-    AgentApproval,
-    AuditLog,
+    AutomationRule,
     Contact,
     Deal,
+    DealContactRole,
+    DealLineItem,
     DealStage,
     Meeting,
+    Note,
+    Product,
     Task,
+    Team,
     User,
 )
-from app.services.products import seed_demo_products_if_empty
+from app.services.approvals import request_approval
+from app.services.audit import log_audit
+from app.services.consent import record_consent
 
-DEFAULT_STAGES: list[tuple[str, bool]] = [
+DEFAULT_STAGES = (
     ("Lead", False),
     ("Qualified", False),
     ("Proposal", False),
     ("Negotiation", False),
     ("Won", True),
     ("Lost", True),
-]
+)
 
-PIPELINE_SAMPLE_ACCOUNTS: list[dict[str, str]] = [
-    {"name": "Northstar Logistics", "domain": "northstarlogistics.com", "industry": "Logistics"},
-    {"name": "BrightPath Health", "domain": "brightpathhealth.com", "industry": "Healthcare"},
-    {"name": "PeakWorks Manufacturing", "domain": "peakworksmfg.com", "industry": "Manufacturing"},
-    {"name": "HarborLane Finance", "domain": "harborlane.com", "industry": "Financial Services"},
-]
+_ACCOUNTS = (
+    ("Northstar Logistics", "northstar.example.com", "Logistics"),
+    ("BrightPath Health", "brightpath.example.com", "Healthcare"),
+    ("PeakWorks Manufacturing", "peakworks.example.com", "Manufacturing"),
+    ("HarborLane Finance", "harborlane.example.com", "Financial services"),
+)
 
-PIPELINE_SAMPLE_CONTACTS: list[dict[str, Any]] = [
-    {"first_name": "Ava", "last_name": "Martinez", "email": "ava.martinez@northstarlogistics.com", "job_title": "VP Operations", "lead_tier": "Hot"},
-    {"first_name": "Noah", "last_name": "Patel", "email": "noah.patel@brightpathhealth.com", "job_title": "Director of IT", "lead_tier": "Warm"},
-    {"first_name": "Mia", "last_name": "Johnson", "email": "mia.johnson@peakworksmfg.com", "job_title": "Head of Revenue", "lead_tier": "Hot"},
-    {"first_name": "Liam", "last_name": "Chen", "email": "liam.chen@harborlane.com", "job_title": "Procurement Lead", "lead_tier": "Warm"},
-    {"first_name": "Emma", "last_name": "Davis", "email": "emma.davis@atlaslogic.io", "job_title": "Founder", "lead_tier": "Warm"},
-    {"first_name": "James", "last_name": "Garcia", "email": "james.garcia@latticeops.io", "job_title": "COO", "lead_tier": "Cold"},
-]
+# first name, last name, email, phone, job title, description, account index
+_CONTACTS = (
+    (
+        "Ava",
+        "Martinez",
+        "ava.martinez@northstar.example.com",
+        "+14155550101",
+        "VP Operations",
+        "Wants to cut empty miles across three regional depots.",
+        0,
+    ),
+    ("Noah", "Patel", "noah.patel@brightpath.example.com", "+14155550102", "Director of IT", None, 1),
+    (
+        "Mia",
+        "Johnson",
+        "mia.johnson@peakworks.example.com",
+        "+14155550103",
+        "Head of Revenue",
+        "Renewal sponsor. Prefers short emails with numbers.",
+        2,
+    ),
+    ("Liam", "Chen", "liam.chen@harborlane.example.com", None, "Procurement Lead", None, 3),
+    ("Emma", "Davis", "emma.davis@example.com", "+14155550105", None, "Independent consultant.", None),
+    ("James", "Garcia", "james.garcia@example.org", None, None, None, None),
+)
 
-PIPELINE_SAMPLE_DEALS: list[dict[str, Any]] = [
-    {"name": "Northstar Routing Expansion", "amount": "42000.00", "probability": 20, "stage": "Lead", "account_index": 0, "contact_index": 0, "days": 45},
-    {"name": "BrightPath Patient Portal", "amount": "28500.00", "probability": 25, "stage": "Lead", "account_index": 1, "contact_index": 1, "days": 38},
-    {"name": "PeakWorks Renewal", "amount": "36000.00", "probability": 45, "stage": "Qualified", "account_index": 2, "contact_index": 2, "days": 30},
-    {"name": "HarborLane Risk Dashboard", "amount": "52000.00", "probability": 50, "stage": "Qualified", "account_index": 3, "contact_index": 3, "days": 42},
-    {"name": "AtlasLogic Starter Rollout", "amount": "14800.00", "probability": 65, "stage": "Proposal", "account_index": None, "contact_index": 4, "days": 18},
-    {"name": "Northstar Fleet Analytics", "amount": "67000.00", "probability": 70, "stage": "Proposal", "account_index": 0, "contact_index": 0, "days": 21},
-    {"name": "PeakWorks Plant Pilot", "amount": "24500.00", "probability": 80, "stage": "Negotiation", "account_index": 2, "contact_index": 2, "days": 12},
-    {"name": "HarborLane Compliance Add-on", "amount": "31000.00", "probability": 85, "stage": "Negotiation", "account_index": 3, "contact_index": 3, "days": 9},
-    {"name": "BrightPath Support Upgrade", "amount": "19500.00", "probability": 100, "stage": "Won", "account_index": 1, "contact_index": 1, "days": -4},
-    {"name": "LatticeOps Replatform", "amount": "22000.00", "probability": 0, "stage": "Lost", "account_index": None, "contact_index": 5, "days": -7},
-]
+_PRODUCTS = (
+    ("Platform subscription", "PLAT-12", "Twelve-month platform subscription", "12000.00"),
+    ("Onboarding package", "ONB-01", "Guided setup, data migration and training", "4500.00"),
+    ("Premium support", "SUP-12", "Priority support with a four-hour response time", "6000.00"),
+    ("Analytics add-on", "ANL-12", "Custom dashboards and scheduled reports", "3500.00"),
+)
+
+# name, amount, probability, stage, account, contact, days until close, days since last activity
+_DEALS = (
+    ("Northstar Routing Expansion", "42000.00", 20, "Lead", 0, 0, 45, 2),
+    ("BrightPath Patient Portal", "28500.00", 25, "Lead", 1, 1, 38, 9),
+    ("PeakWorks Renewal", "36000.00", 45, "Qualified", 2, 2, 30, 1),
+    ("HarborLane Risk Dashboard", "52000.00", 50, "Qualified", 3, 3, 42, 10),
+    ("Davis Advisory Retainer", "4800.00", 65, "Proposal", None, 4, 18, 3),
+    ("Northstar Fleet Analytics", "67000.00", 70, "Proposal", 0, 0, 21, 4),
+    ("PeakWorks Plant Pilot", "24500.00", 80, "Negotiation", 2, 2, 5, 1),
+    ("HarborLane Compliance Add-on", "31000.00", 75, "Negotiation", 3, 3, 12, 18),
+    ("BrightPath Support Upgrade", "19500.00", 100, "Won", 1, 1, -2, 2),
+    ("Garcia Starter Plan", "2200.00", 0, "Lost", None, 5, -3, 3),
+)
 
 
-async def ensure_default_pipeline_stages(session: AsyncSession, team_id: UUID) -> list[DealStage]:
-    """Ensure the canonical six-stage pipeline exists for the team."""
-    result = await session.execute(
-        select(DealStage).where(DealStage.team_id == team_id).order_by(DealStage.position, DealStage.created_at)
-    )
-    stages = list(result.scalars().all())
-    by_name = {stage.name.lower(): stage for stage in stages}
-
-    changed = False
+async def seed_workspace(session: AsyncSession, *, team_id: UUID, owner: User) -> dict[str, DealStage]:
+    """Create what every workspace needs. The caller commits."""
+    existing = await session.scalars(select(DealStage).where(DealStage.team_id == team_id))
+    stages = {stage.name: stage for stage in existing}
     for position, (name, is_closed) in enumerate(DEFAULT_STAGES, start=1):
-        stage = by_name.get(name.lower())
-        if stage is None:
-            stage = DealStage(team_id=team_id, name=name, position=position, is_closed=is_closed)
-            session.add(stage)
-            stages.append(stage)
-            changed = True
-        elif stage.position != position or stage.is_closed != is_closed:
-            stage.position = position
-            stage.is_closed = is_closed
-            changed = True
+        if name not in stages:
+            stages[name] = DealStage(team_id=team_id, name=name, position=position, is_closed=is_closed)
+            session.add(stages[name])
+    await session.flush()
+    await log_audit(
+        session,
+        action="team.created",
+        entity_type="team",
+        entity_id=str(team_id),
+        actor_type="user",
+        actor_id=str(owner.id),
+        team_id=team_id,
+    )
+    return stages
 
-    if changed:
-        await session.flush()
 
-    return sorted(stages, key=lambda stage: (stage.position, stage.created_at))
+async def has_crm_data(session: AsyncSession, *, team_id: UUID) -> bool:
+    """Return whether the team already has records that sample data would mix with."""
+    for model in (Contact, Account, Deal, Product):
+        if await session.scalar(select(model.id).where(model.team_id == team_id).limit(1)) is not None:
+            return True
+    return False
 
 
-async def seed_pipeline_data_if_empty(session: AsyncSession, team_id: UUID, user_id: str | None = None) -> bool:
-    """Seed realistic pipeline data for a dev workspace that has no deals."""
-    settings = get_settings()
-    if settings.app_env.lower() not in {"development", "dev", "local"}:
-        return False
+async def seed_demo_data(session: AsyncSession, *, team: Team, owner: User) -> None:
+    """Add fictional sample records to an empty workspace. The caller commits.
 
-    deal_count = await session.scalar(select(func.count()).select_from(Deal).where(Deal.team_id == team_id))
-    if deal_count and deal_count > 0:
-        await ensure_default_pipeline_stages(session, team_id)
-        await session.commit()
-        return False
+    Addresses use reserved example domains, so a demo can never reach a real person.
+    """
+    team_id = team.id
+    now = datetime.now(UTC)
+    stages = {
+        stage.name: stage for stage in await session.scalars(select(DealStage).where(DealStage.team_id == team_id))
+    }
+    if not team.postal_address:
+        team.postal_address = "100 Example Street, Springfield, USA"
 
-    stages = await ensure_default_pipeline_stages(session, team_id)
-    stage_map = {stage.name: stage for stage in stages}
-
-    owner_uuid = None
-    if user_id:
-        try:
-            owner_uuid = UUID(str(user_id))
-        except ValueError:
-            owner_uuid = None
-
-    if owner_uuid is None:
-        owner_uuid = await session.scalar(select(User.id).where(User.team_id == team_id).order_by(User.created_at).limit(1))
-
-    accounts: list[Account] = []
-    for account_data in PIPELINE_SAMPLE_ACCOUNTS:
-        account = Account(team_id=team_id, **account_data)
-        session.add(account)
-        accounts.append(account)
+    accounts = [
+        Account(team_id=team_id, name=name, domain=domain, industry=industry) for name, domain, industry in _ACCOUNTS
+    ]
+    products = [
+        Product(team_id=team_id, name=name, sku=sku, description=description, price=Decimal(price), custom_fields={})
+        for name, sku, description, price in _PRODUCTS
+    ]
+    session.add_all([*accounts, *products])
     await session.flush()
 
-    contacts: list[Contact] = []
-    for index, contact_data in enumerate(PIPELINE_SAMPLE_CONTACTS):
-        account_id = accounts[index].id if index < len(accounts) else None
+    contacts = []
+    for first, last, email, phone, job_title, description, account in _CONTACTS:
         contact = Contact(
             team_id=team_id,
-            account_id=account_id,
-            consent_email=True,
-            consent_sms=index % 2 == 0,
-            **contact_data,
+            first_name=first,
+            last_name=last,
+            email=email,
+            phone=phone,
+            job_title=job_title,
+            description=description,
+            account_id=accounts[account].id if account is not None else None,
+            preferred_timezone="America/New_York",
+            working_days="Mon-Fri",
+            working_hours_start="09:00",
+            working_hours_end="17:00",
         )
-        session.add(contact)
+        contact.lead_score, contact.lead_tier, contact.lead_reason = score_contact(contact)
         contacts.append(contact)
+    session.add_all(contacts)
+    await session.flush()
+    for contact in contacts[:5]:
+        await record_consent(session, contact, channel="email", granted=True, source="user", actor_id=str(owner.id))
+        if contact.phone:
+            await record_consent(session, contact, channel="sms", granted=True, source="user", actor_id=str(owner.id))
+
+    deals: dict[str, Deal] = {}
+    for name, amount, probability, stage_name, account_index, contact_index, close_in, idle in _DEALS:
+        stage = stages[stage_name]
+        deal = Deal(
+            team_id=team_id,
+            name=name,
+            amount=Decimal(amount),
+            currency="USD",
+            probability=probability,
+            expected_close_date=date.today() + timedelta(days=close_in),
+            owner_user_id=owner.id,
+            stage_id=stage.id,
+            account_id=accounts[account_index].id if account_index is not None else None,
+            contact_id=contacts[contact_index].id,
+            created_at=now - timedelta(days=idle + 20),
+            last_activity_at=now - timedelta(days=idle),
+            closed_at=now - timedelta(days=idle) if stage.is_closed else None,
+        )
+        if stage.is_closed:
+            deal.deal_health, deal.deal_reason = "healthy", f"Closed: {stage.name}."
+        else:
+            assessment = assess_deal(deal, now=now)
+            deal.deal_health, deal.deal_reason = assessment.health, assessment.reason
+        deals[name] = deal
+    session.add_all(deals.values())
     await session.flush()
 
-    for deal_data in PIPELINE_SAMPLE_DEALS:
-        account_index = deal_data["account_index"]
-        contact_index = deal_data["contact_index"]
-        stage = stage_map[deal_data["stage"]]
+    pilot = deals["PeakWorks Plant Pilot"]
+    analytics = deals["Northstar Fleet Analytics"]
+    for product, quantity in ((products[0], 1), (products[1], 1), (products[2], 1)):
         session.add(
-            Deal(
+            DealLineItem(
                 team_id=team_id,
-                name=deal_data["name"],
-                amount=Decimal(deal_data["amount"]),
+                deal_id=analytics.id,
+                product_id=product.id,
+                quantity=Decimal(quantity),
+                unit_price=product.price,
+                subtotal=product.price * quantity,
                 currency="USD",
-                probability=deal_data["probability"],
-                expected_close_date=date.today() + timedelta(days=deal_data["days"]),
-                owner_user_id=owner_uuid,
-                stage_id=stage.id,
-                account_id=accounts[account_index].id if account_index is not None else None,
-                contact_id=contacts[contact_index].id if contact_index is not None else None,
             )
         )
-
-    await seed_demo_products_if_empty(session, team_id=team_id)
-    await session.commit()
-    return True
-
-async def seed_starter_data_if_empty(session: AsyncSession, team_id: UUID, user_id: str) -> bool:
-    """Seed starter CRM data for a new team if they have no records."""
-    # Check if we already have contacts (cheapest check)
-    contact_count = await session.scalar(
-        select(func.count()).select_from(Contact).where(Contact.team_id == team_id)
+    session.add_all(
+        [
+            DealContactRole(team_id=team_id, deal_id=analytics.id, contact_id=contacts[0].id, role="decision_maker"),
+            Task(
+                team_id=team_id,
+                title="Confirm the pilot scope with Mia",
+                description="Agree which lines are in the pilot and who signs it off.",
+                due_at=now + timedelta(days=1),
+                priority="high",
+                status="open",
+                assigned_user_id=str(owner.id),
+                contact_id=contacts[2].id,
+                deal_id=pilot.id,
+                account_id=accounts[2].id,
+            ),
+            Task(
+                team_id=team_id,
+                title="Send HarborLane the security questionnaire",
+                due_at=now + timedelta(days=3),
+                priority="med",
+                status="open",
+                assigned_user_id=str(owner.id),
+                contact_id=contacts[3].id,
+                account_id=accounts[3].id,
+            ),
+            Meeting(
+                team_id=team_id,
+                title="Northstar proposal review",
+                description="Walk through scope, pricing and rollout plan.",
+                starts_at=_next_weekday(now),
+                ends_at=_next_weekday(now) + timedelta(minutes=45),
+                timezone=team.timezone,
+                location="Video call",
+                meeting_type="demo",
+                status="scheduled",
+                reminder_minutes=15,
+                contact_id=contacts[0].id,
+                deal_id=analytics.id,
+                account_id=accounts[0].id,
+            ),
+            Note(
+                team_id=team_id,
+                body="Mia has budget approval for the pilot. The plant manager still needs to agree on dates.",
+                entity_type="deal",
+                entity_id=pilot.id,
+                created_by_user_id=str(owner.id),
+            ),
+            AutomationRule(
+                team_id=team_id,
+                name="Plan next steps after a meeting",
+                description="Creates a follow-up task when a meeting is completed.",
+                trigger_type="meeting.completed",
+                conditions_json={"type": "always"},
+                action_type="create_task",
+                action_payload_json={"title": "Send a recap and agree on next steps", "priority": "high"},
+                is_enabled=True,
+            ),
+        ]
     )
-    if contact_count and contact_count > 0:
-        return False
-
-    # 1. Ensure Default Stages
-    stages_result = await session.execute(
-        select(DealStage).where(DealStage.team_id == team_id).order_by(DealStage.position)
+    quiet = deals["HarborLane Compliance Add-on"]
+    await request_approval(
+        session,
+        contact=contacts[3],
+        team=team,
+        draft=template_draft(intent="nurture", contact=contacts[3], team=team, deal=quiet),
+        source="nurture",
+        deal_id=quiet.id,
     )
-    stages = list(stages_result.scalars().all())
-    if not stages:
-        for pos, (name, is_closed) in enumerate(DEFAULT_STAGES, start=1):
-            stage = DealStage(team_id=team_id, name=name, position=pos, is_closed=is_closed)
-            session.add(stage)
-            stages.append(stage)
-        await session.flush()
-
-    stage_map = {s.name: s for s in stages}
-
-    # 2. Accounts
-    acc1 = Account(team_id=team_id, name="Stark Industries", domain="stark.com", industry="Technology")
-    acc2 = Account(team_id=team_id, name="Wayne Enterprises", domain="wayne.com", industry="Conglomerate")
-    session.add_all([acc1, acc2])
-    await session.flush()
-
-    # 3. Contacts
-    c1 = Contact(team_id=team_id, account_id=acc1.id, first_name="Tony", last_name="Stark", email="tony@stark.com", lead_tier="Hot")
-    c2 = Contact(team_id=team_id, account_id=acc2.id, first_name="Bruce", last_name="Wayne", email="bruce@wayne.com", lead_tier="Warm")
-    c3 = Contact(team_id=team_id, first_name="Peter", last_name="Parker", email="peter@dailybugle.com", lead_tier="Cold")
-    session.add_all([c1, c2, c3])
-    await session.flush()
-
-    # 4. Deals
-    d1 = Deal(
-        team_id=team_id,
-        account_id=acc1.id,
-        contact_id=c1.id,
-        name="Arc Reactor Expansion",
-        amount=Decimal("50000.00"),
-        probability=80,
-        stage_id=stage_map["Proposal"].id,
-        owner_user_id=user_id,
-        expected_close_date=date.today() + timedelta(days=30)
-    )
-    d2 = Deal(
-        team_id=team_id,
-        account_id=acc2.id,
-        contact_id=c2.id,
-        name="Bat-Gadget Pilot",
-        amount=Decimal("15000.00"),
-        probability=40,
-        stage_id=stage_map["Qualified"].id,
-        owner_user_id=user_id,
-        expected_close_date=date.today() + timedelta(days=60)
-    )
-    d3 = Deal(
-        team_id=team_id,
-        contact_id=c3.id,
-        name="Freelance Photography Contract",
-        amount=Decimal("2000.00"),
-        probability=10,
-        stage_id=stage_map["Lead"].id,
-        owner_user_id=user_id,
-        expected_close_date=date.today() + timedelta(days=14)
-    )
-    session.add_all([d1, d2, d3])
-    await session.flush()
-
-    # 5. Tasks
-    t1 = Task(team_id=team_id, assigned_user_id=user_id, title="Follow up with Tony", description="Check status of the proposal", due_at=datetime.now(UTC) + timedelta(days=1), status="open")
-    t2 = Task(team_id=team_id, assigned_user_id=user_id, title="Draft Wayne contract", description="Need legal review", due_at=datetime.now(UTC) + timedelta(days=3), status="open")
-    session.add_all([t1, t2])
-
-    # 6. Meeting
-    m1 = Meeting(
-        team_id=team_id,
-        contact_id=c1.id,
-        deal_id=d1.id,
-        title="Strategy Review",
-        description="Discuss next steps",
-        starts_at=datetime.now(UTC) + timedelta(days=2),
-        ends_at=datetime.now(UTC) + timedelta(days=2, minutes=60),
-        status="scheduled"
-    )
-    session.add(m1)
-
-    # 7. Approval item
-    app1 = AgentApproval(
-        team_id=team_id,
-        contact_id=c2.id,
-        deal_id=d2.id,
-        type="email_draft",
-        status="pending",
-        created_at=datetime.now(UTC)
-    )
-    session.add(app1)
-
-    # 8. Activity Logs
-    log1 = AuditLog(
-        team_id=team_id,
-        actor_id=user_id,
+    await log_audit(
+        session,
+        action="team.sample_data_added",
+        entity_type="team",
+        entity_id=str(team_id),
         actor_type="user",
-        action="contact.created",
-        entity_type="contact",
-        entity_id=str(c1.id),
-        message="Created Tony Stark contact"
-    )
-    log2 = AuditLog(
+        actor_id=str(owner.id),
         team_id=team_id,
-        actor_id="ai-agent",
-        actor_type="ai",
-        action="deal.updated",
-        entity_type="deal",
-        entity_id=str(d1.id),
-        message="AI increased probability based on sentiment"
     )
-    session.add_all([log1, log2])
 
-    # Ensure products exist
-    await seed_demo_products_if_empty(session, team_id=team_id)
 
-    await session.commit()
-    return True
+def _next_weekday(now: datetime) -> datetime:
+    """Two days from now at 15:00 UTC, moved past the weekend."""
+    day = now + timedelta(days=2)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return day.replace(hour=15, minute=0, second=0, microsecond=0)

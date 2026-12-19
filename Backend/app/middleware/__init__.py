@@ -1,1 +1,0 @@
-# Acufy CRM — FastAPI Middleware

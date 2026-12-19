@@ -1,13 +1,24 @@
 """Schemas for CRM APIs."""
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Annotated, Any, ClassVar, Literal, Self
 from uuid import UUID
+from zoneinfo import available_timezones
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    StringConstraints,
+    model_validator,
+)
 
 from app.models.user import UserRole
+from app.services.phone import normalize_phone
 
 
 class ORMBaseSchema(BaseModel):
@@ -16,12 +27,64 @@ class ORMBaseSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class PatchSchema(BaseModel):
+    """Base for PATCH bodies: omitted means unchanged, and null only clears optional columns."""
+
+    not_null: ClassVar[frozenset[str]] = frozenset()
+
+    @model_validator(mode="after")
+    def reject_null_for_required_columns(self) -> Self:
+        nulls = [name for name in sorted(self.not_null & self.model_fields_set) if getattr(self, name) is None]
+        if nulls:
+            raise ValueError(f"These fields cannot be empty: {', '.join(nulls)}.")
+        return self
+
+
+def _check_timezone(value: str) -> str:
+    if value not in available_timezones():
+        raise ValueError("Unknown timezone. Use a name such as Europe/London.")
+    return value
+
+
+def _check_clock(value: str) -> str:
+    try:
+        return datetime.strptime(value.strip(), "%H:%M").strftime("%H:%M")
+    except ValueError:
+        raise ValueError("Use 24-hour time such as 09:00.") from None
+
+
+Trimmed = StringConstraints(strip_whitespace=True, min_length=1)
+Timezone = Annotated[str, AfterValidator(_check_timezone)]
+ClockTime = Annotated[str, AfterValidator(_check_clock)]
+# PostgreSQL accepts dates that Python cannot read back, which would break every list they appear in.
+Moment = Annotated[AwareDatetime, Field(ge=datetime(2000, 1, 1, tzinfo=UTC), lt=datetime(2100, 1, 1, tzinfo=UTC))]
+CalendarDate = Annotated[date, Field(ge=date(2000, 1, 1), lt=date(2100, 1, 1))]
+PhoneNumber = Annotated[str, AfterValidator(normalize_phone)]
+Currency = Annotated[str, StringConstraints(strip_whitespace=True, to_upper=True, pattern=r"^[A-Za-z]{3}$")]
+Money = Annotated[Decimal, Field(ge=0, max_digits=12, decimal_places=2)]
+StakeholderRole = Literal["decision_maker", "champion", "influencer", "blocker", "end_user"]
+MeetingType = Literal["call", "demo", "followup", "internal"]
+TaskPriority = Literal["low", "med", "high"]
+TaskStatus = Literal["open", "done", "cancelled"]
+
+
 class TeamRead(ORMBaseSchema):
     id: UUID
     name: str
     timezone: str
+    postal_address: str | None
+    email_signature: str | None
     created_at: datetime
     updated_at: datetime
+
+
+class TeamUpdate(PatchSchema):
+    not_null = frozenset({"name", "timezone"})
+
+    name: Annotated[str, Trimmed] | None = Field(default=None, max_length=255)
+    timezone: Timezone | None = None
+    postal_address: str | None = Field(default=None, max_length=500)
+    email_signature: str | None = Field(default=None, max_length=1000)
 
 
 class EmailMessageRead(ORMBaseSchema):
@@ -87,37 +150,39 @@ class ContactRead(ORMBaseSchema):
 
 
 class ContactCreate(BaseModel):
-    first_name: str = Field(min_length=1, max_length=100)
-    last_name: str = Field(min_length=1, max_length=100)
+    first_name: Annotated[str, Trimmed] = Field(max_length=100)
+    last_name: Annotated[str, Trimmed] = Field(max_length=100)
     email: EmailStr
-    phone: str | None = Field(default=None, max_length=50)
+    phone: PhoneNumber | None = None
     consent_sms: bool = False
     consent_email: bool = False
     job_title: str | None = Field(default=None, max_length=100)
     description: str | None = Field(default=None, max_length=1000)
     account_id: UUID | None = None
-    preferred_timezone: str | None = Field(default=None, max_length=100)
+    preferred_timezone: Timezone | None = None
     working_days: str | None = Field(default="Mon-Fri", max_length=100)
-    working_hours_start: str | None = Field(default="09:00", max_length=20)
-    working_hours_end: str | None = Field(default="17:00", max_length=20)
+    working_hours_start: ClockTime | None = "09:00"
+    working_hours_end: ClockTime | None = "17:00"
     preferred_meeting_windows: str | None = Field(default=None, max_length=255)
     blocked_days: str | None = Field(default=None, max_length=255)
 
 
-class ContactUpdate(BaseModel):
-    first_name: str | None = Field(default=None, min_length=1, max_length=100)
-    last_name: str | None = Field(default=None, min_length=1, max_length=100)
+class ContactUpdate(PatchSchema):
+    not_null = frozenset({"first_name", "last_name", "email", "consent_sms", "consent_email"})
+
+    first_name: Annotated[str, Trimmed] | None = Field(default=None, max_length=100)
+    last_name: Annotated[str, Trimmed] | None = Field(default=None, max_length=100)
     email: EmailStr | None = None
-    phone: str | None = Field(default=None, max_length=50)
+    phone: PhoneNumber | None = None
     consent_sms: bool | None = None
     consent_email: bool | None = None
     job_title: str | None = Field(default=None, max_length=100)
     description: str | None = Field(default=None, max_length=1000)
     account_id: UUID | None = None
-    preferred_timezone: str | None = Field(default=None, max_length=100)
+    preferred_timezone: Timezone | None = None
     working_days: str | None = Field(default=None, max_length=100)
-    working_hours_start: str | None = Field(default=None, max_length=20)
-    working_hours_end: str | None = Field(default=None, max_length=20)
+    working_hours_start: ClockTime | None = None
+    working_hours_end: ClockTime | None = None
     preferred_meeting_windows: str | None = Field(default=None, max_length=255)
     blocked_days: str | None = Field(default=None, max_length=255)
 
@@ -154,7 +219,7 @@ class AccountDetailClosedDealRead(BaseModel):
     name: str
     amount: Decimal | None
     stage: str
-    updated_at: datetime
+    closed_at: datetime | None
 
 
 class AccountDetailStakeholderRead(BaseModel):
@@ -176,7 +241,6 @@ class AccountDetailRead(BaseModel):
     name: str
     website: str | None
     industry: str | None
-    size: str | None
     created_at: datetime
     contacts: list[AccountDetailContactRead]
     open_deals: list[AccountDetailOpenDealRead]
@@ -199,25 +263,35 @@ class ProductRead(ORMBaseSchema):
 
 
 class ProductCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=255)
-    sku: str = Field(min_length=1, max_length=100)
+    name: Annotated[str, Trimmed] = Field(max_length=255)
+    sku: Annotated[str, Trimmed] = Field(max_length=100)
     description: str | None = Field(default=None, max_length=2000)
-    price: Decimal = Field(gt=0)
-    currency: str = Field(default="USD", min_length=3, max_length=3)
+    price: Money
+    currency: Currency = "USD"
     custom_fields: dict[str, Any] = Field(default_factory=dict)
 
 
-class ProductUpdate(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=255)
-    sku: str | None = Field(default=None, min_length=1, max_length=100)
+class ProductUpdate(PatchSchema):
+    not_null = frozenset({"name", "sku", "price", "currency", "custom_fields"})
+
+    name: Annotated[str, Trimmed] | None = Field(default=None, max_length=255)
+    sku: Annotated[str, Trimmed] | None = Field(default=None, max_length=100)
     description: str | None = Field(default=None, max_length=2000)
-    price: Decimal | None = Field(default=None, gt=0)
-    currency: str | None = Field(default=None, min_length=3, max_length=3)
+    price: Money | None = None
+    currency: Currency | None = None
     custom_fields: dict[str, Any] | None = None
 
 
 class AccountCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=255)
+    name: Annotated[str, Trimmed] = Field(max_length=255)
+    domain: str | None = Field(default=None, max_length=255)
+    industry: str | None = Field(default=None, max_length=255)
+
+
+class AccountUpdate(PatchSchema):
+    not_null = frozenset({"name"})
+
+    name: Annotated[str, Trimmed] | None = Field(default=None, max_length=255)
     domain: str | None = Field(default=None, max_length=255)
     industry: str | None = Field(default=None, max_length=255)
 
@@ -239,34 +313,56 @@ class UserRead(ORMBaseSchema):
     role: UserRole
 
 
+class UserCreate(BaseModel):
+    email: EmailStr = Field(max_length=320)
+    full_name: Annotated[str, Trimmed] = Field(max_length=255)
+    role: UserRole = UserRole.REP
+
+
+class UserRoleUpdate(BaseModel):
+    role: UserRole
+
+
 class DealCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=255)
-    amount: Decimal | None = None
-    currency: str = Field(default="USD", min_length=3, max_length=3)
+    name: Annotated[str, Trimmed] = Field(max_length=255)
+    amount: Money | None = None
+    currency: Currency = "USD"
     probability: int | None = Field(default=None, ge=0, le=100)
-    expected_close_date: date | None = None
+    expected_close_date: CalendarDate | None = None
     owner_user_id: UUID | None = None
     stage_id: UUID
     contact_id: UUID | None = None
     account_id: UUID | None = None
 
     @model_validator(mode="after")
-    def validate_shape(self) -> "DealCreate":
+    def validate_shape(self) -> Self:
         if self.contact_id is None and self.account_id is None:
-            raise ValueError("At least one of contact_id or account_id is required.")
+            raise ValueError("Link the deal to a contact, an account, or both.")
         return self
 
 
-class DealUpdate(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=255)
-    amount: Decimal | None = None
-    currency: str | None = Field(default=None, min_length=3, max_length=3)
+class DealUpdate(PatchSchema):
+    not_null = frozenset({"name", "currency", "stage_id"})
+
+    name: Annotated[str, Trimmed] | None = Field(default=None, max_length=255)
+    amount: Money | None = None
+    currency: Currency | None = None
     probability: int | None = Field(default=None, ge=0, le=100)
-    expected_close_date: date | None = None
+    expected_close_date: CalendarDate | None = None
     owner_user_id: UUID | None = None
     stage_id: UUID | None = None
     contact_id: UUID | None = None
     account_id: UUID | None = None
+
+
+class DealRefRead(ORMBaseSchema):
+    """A deal as shown on a related record."""
+
+    id: UUID
+    name: str
+    amount: Decimal | None
+    currency: str
+    stage_id: UUID
 
 
 class DealStageUpdate(BaseModel):
@@ -287,6 +383,8 @@ class DealSummaryRead(ORMBaseSchema):
     account_id: UUID | None
     deal_health: str
     deal_reason: str | None
+    last_activity_at: datetime
+    closed_at: datetime | None
     created_at: datetime
     updated_at: datetime
     stage: DealStageRead
@@ -313,13 +411,15 @@ class DealLineItemRead(ORMBaseSchema):
 
 class DealLineItemCreate(BaseModel):
     product_id: UUID
-    quantity: Decimal = Field(gt=0)
-    unit_price: Decimal | None = Field(default=None, gt=0)
+    quantity: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+    unit_price: Money | None = None
 
 
-class DealLineItemUpdate(BaseModel):
-    quantity: Decimal | None = Field(default=None, gt=0)
-    unit_price: Decimal | None = Field(default=None, gt=0)
+class DealLineItemUpdate(PatchSchema):
+    not_null = frozenset({"quantity", "unit_price"})
+
+    quantity: Decimal | None = Field(default=None, gt=0, max_digits=12, decimal_places=2)
+    unit_price: Money | None = None
 
 
 class DealContactRoleRead(ORMBaseSchema):
@@ -335,15 +435,11 @@ class DealContactRoleRead(ORMBaseSchema):
 
 class DealContactRoleCreate(BaseModel):
     contact_id: UUID
-    role: str = Field(pattern="^(decision_maker|champion|influencer|blocker|end_user)$")
+    role: StakeholderRole
 
 
 class DealContactRoleUpdate(BaseModel):
-    role: str = Field(pattern="^(decision_maker|champion|influencer|blocker|end_user)$")
-
-
-class DealDetailRead(DealSummaryRead):
-    pass
+    role: StakeholderRole
 
 
 class MeetingRead(ORMBaseSchema):
@@ -364,41 +460,43 @@ class MeetingRead(ORMBaseSchema):
     created_at: datetime
     updated_at: datetime
     contact: ContactRead | None = None
-    deal: DealSummaryRead | None = None
+    deal: DealRefRead | None = None
     account: AccountRead | None = None
 
 
 class MeetingCreate(BaseModel):
-    title: str = Field(min_length=1, max_length=255)
+    title: Annotated[str, Trimmed] = Field(max_length=255)
     description: str | None = Field(default=None, max_length=2000)
-    starts_at: datetime
-    ends_at: datetime
-    timezone: str = Field(default="UTC", max_length=100)
+    starts_at: Moment
+    ends_at: Moment
+    timezone: Timezone = "UTC"
     location: str | None = Field(default=None, max_length=500)
-    meeting_type: str = Field(pattern="^(call|demo|followup|internal)$", default="internal")
-    reminder_minutes: int | None = None
+    meeting_type: MeetingType = "internal"
+    reminder_minutes: int | None = Field(default=None, ge=0, le=10080)
     contact_id: UUID | None = None
     deal_id: UUID | None = None
     account_id: UUID | None = None
 
 
-class MeetingUpdate(BaseModel):
-    title: str | None = Field(default=None, min_length=1, max_length=255)
+class MeetingUpdate(PatchSchema):
+    not_null = frozenset({"title", "starts_at", "ends_at", "timezone", "meeting_type"})
+
+    title: Annotated[str, Trimmed] | None = Field(default=None, max_length=255)
     description: str | None = Field(default=None, max_length=2000)
-    starts_at: datetime | None = None
-    ends_at: datetime | None = None
-    timezone: str | None = Field(default=None, max_length=100)
+    starts_at: Moment | None = None
+    ends_at: Moment | None = None
+    timezone: Timezone | None = None
     location: str | None = Field(default=None, max_length=500)
-    meeting_type: str | None = Field(pattern="^(call|demo|followup|internal)$", default=None)
-    reminder_minutes: int | None = None
+    meeting_type: MeetingType | None = None
+    reminder_minutes: int | None = Field(default=None, ge=0, le=10080)
     contact_id: UUID | None = None
     deal_id: UUID | None = None
     account_id: UUID | None = None
 
 
 class SMSMessageSend(BaseModel):
-    to_number: str = Field(min_length=5, max_length=40)
-    body: str = Field(min_length=1, max_length=1600)
+    to_number: PhoneNumber
+    body: Annotated[str, Trimmed] = Field(max_length=1600)
     contact_id: UUID | None = None
 
 
@@ -425,32 +523,34 @@ class TaskRead(ORMBaseSchema):
     created_at: datetime
     updated_at: datetime
     contact: ContactRead | None = None
-    deal: DealSummaryRead | None = None
+    deal: DealRefRead | None = None
     account: AccountRead | None = None
 
 
 class TaskCreate(BaseModel):
-    title: str = Field(min_length=1, max_length=255)
+    title: Annotated[str, Trimmed] = Field(max_length=255)
     description: str | None = Field(default=None, max_length=2000)
-    due_at: datetime | None = None
-    priority: str = Field(pattern="^(low|med|high)$", default="med")
-    status: str = Field(pattern="^(open|done|cancelled)$", default="open")
+    due_at: Moment | None = None
+    priority: TaskPriority = "med"
+    status: TaskStatus = "open"
     contact_id: UUID | None = None
     deal_id: UUID | None = None
     account_id: UUID | None = None
-    assigned_user_id: str | None = None
+    assigned_user_id: UUID | None = None
 
 
-class TaskUpdate(BaseModel):
-    title: str | None = Field(default=None, min_length=1, max_length=255)
+class TaskUpdate(PatchSchema):
+    not_null = frozenset({"title", "priority", "status"})
+
+    title: Annotated[str, Trimmed] | None = Field(default=None, max_length=255)
     description: str | None = Field(default=None, max_length=2000)
-    due_at: datetime | None = None
-    priority: str | None = Field(pattern="^(low|med|high)$", default=None)
-    status: str | None = Field(pattern="^(open|done|cancelled)$", default=None)
+    due_at: Moment | None = None
+    priority: TaskPriority | None = None
+    status: TaskStatus | None = None
     contact_id: UUID | None = None
     deal_id: UUID | None = None
     account_id: UUID | None = None
-    assigned_user_id: str | None = None
+    assigned_user_id: UUID | None = None
 
 
 class DocumentRead(ORMBaseSchema):
@@ -461,25 +561,19 @@ class DocumentRead(ORMBaseSchema):
     account_id: UUID | None
     title: str
     document_type: str
+    content: str
     content_format: str
     status: str
     created_at: datetime
     updated_at: datetime
 
 
-class ProposalDraftResponse(BaseModel):
-    document: DocumentRead
-    title: str
-    content: str
-    content_format: str
-
-
 class BulkDeleteRequest(BaseModel):
-    ids: list[UUID] = Field(min_length=1)
+    ids: list[UUID] = Field(min_length=1, max_length=500)
 
 
 class BulkDealStageUpdateRequest(BaseModel):
-    ids: list[UUID] = Field(min_length=1)
+    ids: list[UUID] = Field(min_length=1, max_length=500)
     stage_id: UUID
 
 
@@ -500,6 +594,15 @@ class ImportResultResponse(BaseModel):
     skipped: int
     failed: int
     errors: list[ImportRowError]
+    # Set when the file is large enough to be imported in the background.
+    queued: bool = False
+
+
+class ImportPreviewResponse(BaseModel):
+    headers: list[str]
+    rows: list[dict[str, str]]
+    row_count: int
+    suggested_map: dict[str, str]
 
 
 class DealTimelineItem(BaseModel):
@@ -510,7 +613,7 @@ class DealTimelineItem(BaseModel):
 
 
 class ReportsSummaryRead(BaseModel):
-    total_contacts: int
+    new_contacts: int
     open_deals: int
     won_deals: int
     lost_deals: int
@@ -526,8 +629,7 @@ class ReportsPipelineStageRead(BaseModel):
 
 
 class ReportsPipelineRead(BaseModel):
-    deals_by_stage: list[ReportsPipelineStageRead]
-    stages: list[ReportsPipelineStageRead] = Field(default_factory=list)
+    stages: list[ReportsPipelineStageRead]
 
 
 class ReportsPerformanceRead(BaseModel):
@@ -539,18 +641,17 @@ class ReportsPerformanceRead(BaseModel):
 
 
 DealSummaryRead.model_rebuild()
-DealDetailRead.model_rebuild()
 SMSMessageRead.model_rebuild()
 
 
 class NoteCreate(BaseModel):
-    body: str = Field(min_length=1, max_length=5000)
-    entity_type: str = Field(min_length=1, max_length=50)
+    body: Annotated[str, Trimmed] = Field(max_length=5000)
+    entity_type: Literal["contact", "account", "deal"]
     entity_id: UUID
 
 
 class NoteUpdate(BaseModel):
-    body: str | None = Field(default=None, min_length=1, max_length=5000)
+    body: Annotated[str, Trimmed] = Field(max_length=5000)
 
 
 class NoteOut(ORMBaseSchema):
@@ -576,22 +677,59 @@ class ActivityFeedItem(BaseModel):
     metadata_json: dict[str, Any] | None = None
 
 
+AutomationTrigger = Literal[
+    "contact.created",
+    "lead.qualified_hot",
+    "deal.created",
+    "deal.stage_changed",
+    "meeting.completed",
+    "task.completed",
+    "task.overdue",
+    "approval.approved",
+]
+AutomationAction = Literal[
+    "create_task",
+    "create_note",
+    "create_meeting",
+    "notify_user",
+    "assign_owner",
+    "change_status",
+    "draft_email",
+]
+
+
+class AutomationCondition(BaseModel):
+    type: Literal[
+        "always",
+        "stage_equals",
+        "deal_value_gt",
+        "priority_equals",
+        "lead_tier_equals",
+        "deal_health_equals",
+    ] = "always"
+    value: str | float | None = None
+
+
 class AutomationRuleCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=255)
+    name: Annotated[str, Trimmed] = Field(max_length=255)
     description: str | None = Field(default=None, max_length=500)
-    trigger_type: str = Field(min_length=1, max_length=100)
-    conditions_json: dict[str, Any] = Field(default_factory=dict)
-    action_type: str = Field(min_length=1, max_length=100)
+    trigger_type: AutomationTrigger
+    conditions_json: AutomationCondition = Field(default_factory=AutomationCondition)
+    action_type: AutomationAction
     action_payload_json: dict[str, Any] = Field(default_factory=dict)
     is_enabled: bool = True
 
 
-class AutomationRuleUpdate(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=255)
+class AutomationRuleUpdate(PatchSchema):
+    not_null = frozenset(
+        {"name", "trigger_type", "conditions_json", "action_type", "action_payload_json", "is_enabled"}
+    )
+
+    name: Annotated[str, Trimmed] | None = Field(default=None, max_length=255)
     description: str | None = Field(default=None, max_length=500)
-    trigger_type: str | None = Field(default=None, min_length=1, max_length=100)
-    conditions_json: dict[str, Any] | None = None
-    action_type: str | None = Field(default=None, min_length=1, max_length=100)
+    trigger_type: AutomationTrigger | None = None
+    conditions_json: AutomationCondition | None = None
+    action_type: AutomationAction | None = None
     action_payload_json: dict[str, Any] | None = None
     is_enabled: bool | None = None
 

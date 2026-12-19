@@ -1,337 +1,210 @@
-import { useState } from "react";
+import { useState } from 'react'
+import { Button, Card, Details, Page } from '../components/ui'
+import { api } from '../lib/api'
+import { formatLabel } from '../lib/format'
+import { useAction } from '../lib/query'
+import type { ImportPreview, ImportResult } from '../lib/types'
 
-import type { CsvPreview, ImportResult, ImportRowError } from "../lib/api";
-import {
-  previewCsv,
-  importContactsCsvMapped,
-  downloadContactsCsv,
-  downloadDealsCsv,
-  triggerBlobDownload,
-} from "../lib/api";
-import type { PageProps } from "../types/appState";
+type Entity = 'contacts' | 'accounts' | 'products'
 
-const CRM_FIELDS = [
-  { value: "",            label: "— Skip column —" },
-  { value: "name",        label: "Full Name (auto-split)" },
-  { value: "first_name",  label: "First Name" },
-  { value: "last_name",   label: "Last Name" },
-  { value: "email",       label: "Email" },
-  { value: "phone",       label: "Phone" },
-];
+/** Columns that each import understands. The server validates them again. */
+const FIELDS: Record<Entity, { name: string; required?: boolean }[]> = {
+  contacts: [
+    { name: 'email', required: true },
+    { name: 'first_name' },
+    { name: 'last_name' },
+    { name: 'name' },
+    { name: 'phone' },
+    { name: 'job_title' },
+    { name: 'account' },
+    { name: 'description' },
+    { name: 'consent_email' },
+    { name: 'consent_sms' },
+  ],
+  accounts: [{ name: 'name', required: true }, { name: 'domain' }, { name: 'industry' }],
+  products: [
+    { name: 'name', required: true },
+    { name: 'sku', required: true },
+    { name: 'price', required: true },
+    { name: 'currency' },
+    { name: 'description' },
+  ],
+}
 
-export function ImportExportPage(_props: PageProps) {
-  // ── Import state ──────────────────────────────────────────────────────────
-  const [importFile, setImportFile] = useState<File | null>(null);
-  const [csvPreview, setCsvPreview] = useState<CsvPreview | null>(null);
-  const [columnMap, setColumnMap] = useState<Record<string, string>>({});
-  const [previewing, setPreviewing] = useState(false);
-  const [importing, setImporting] = useState(false);
-  const [importResult, setImportResult] = useState<ImportResult | null>(null);
-  const [importError, setImportError] = useState<string | null>(null);
+export default function ImportExportPage() {
+  const { busy, run } = useAction()
+  return (
+    <Page subtitle="Move data in and out as CSV files." title="Import and export">
+      <ImportCard />
+      <Card title="Export">
+        <p>Download everything your team has.</p>
+        <div className="actions">
+          {['contacts', 'accounts', 'products', 'deals'].map((entity) => (
+            <Button
+              disabled={busy}
+              key={entity}
+              onClick={() => void run(() => api.download(`/export/${entity}.csv`, `${entity}.csv`))}
+            >
+              {formatLabel(entity)}
+            </Button>
+          ))}
+        </div>
+      </Card>
+    </Page>
+  )
+}
 
-  // ── Export state ─────────────────────────────────────────────────────────
-  const [exportingContacts, setExportingContacts] = useState(false);
-  const [exportingDeals, setExportingDeals] = useState(false);
-  const [exportMsg, setExportMsg] = useState<string | null>(null);
+function ImportCard() {
+  const [entity, setEntity] = useState<Entity>('contacts')
+  const [file, setFile] = useState<File | null>(null)
+  const [preview, setPreview] = useState<ImportPreview | null>(null)
+  const [mapping, setMapping] = useState<Record<string, string>>({})
+  const [result, setResult] = useState<ImportResult | null>(null)
+  const { busy, run } = useAction()
 
-  // Step 1: file picked → upload for preview
-  async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0] ?? null;
-    setImportFile(file);
-    setCsvPreview(null);
-    setColumnMap({});
-    setImportResult(null);
-    setImportError(null);
-    if (!file) return;
-
-    setPreviewing(true);
-    try {
-      const preview = await previewCsv(file);
-      setCsvPreview(preview);
-      // Auto-map columns whose name contains a CRM field keyword
-      const autoMap: Record<string, string> = {};
-      for (const header of preview.headers) {
-        const lower = header.toLowerCase().replace(/[^a-z]/g, "");
-        if (lower.includes("email")) autoMap[header] = "email";
-        else if (lower.includes("phone") || lower.includes("mobile")) autoMap[header] = "phone";
-        else if (lower.includes("fullname") || lower.includes("name")) autoMap[header] = "name";
-        else if (lower.includes("first")) autoMap[header] = "first_name";
-        else if (lower.includes("last")) autoMap[header] = "last_name";
-        else autoMap[header] = "";
-      }
-      setColumnMap(autoMap);
-    } catch (err) {
-      setImportError(err instanceof Error ? err.message : "Failed to read CSV.");
-    } finally {
-      setPreviewing(false);
-    }
+  async function inspect(nextEntity: Entity, nextFile: File | null) {
+    setEntity(nextEntity)
+    setFile(nextFile)
+    setPreview(null)
+    setResult(null)
+    if (!nextFile) return
+    const form = new FormData()
+    form.set('file', nextFile)
+    const found = await run(() => api.post<ImportPreview>(`/import/${nextEntity}/preview`, form))
+    if (!found) return
+    setPreview(found)
+    setMapping(found.suggested_map)
   }
 
-  // Step 2: Run import
-  async function handleImport() {
-    if (!importFile) return;
-    // Build map: only entries with a value
-    const activeMap: Record<string, string> = {};
-    for (const [col, crm] of Object.entries(columnMap)) {
-      if (crm) activeMap[crm] = col;
-    }
-    setImporting(true);
-    setImportError(null);
-    setImportResult(null);
-    try {
-      const result = await importContactsCsvMapped(importFile, activeMap);
-      setImportResult(result);
-    } catch (err) {
-      setImportError(err instanceof Error ? err.message : "Import failed.");
-    } finally {
-      setImporting(false);
-    }
+  async function start() {
+    if (!file) return
+    const chosen = Object.fromEntries(Object.entries(mapping).filter(([, header]) => header))
+    const form = new FormData()
+    form.set('file', file)
+    form.set('column_map', JSON.stringify(chosen))
+    const outcome = await run(() => api.post<ImportResult>(`/import/${entity}`, form))
+    if (!outcome) return
+    setResult(outcome)
+    setPreview(null)
   }
 
-  function resetImport() {
-    setImportFile(null);
-    setCsvPreview(null);
-    setColumnMap({});
-    setImportResult(null);
-    setImportError(null);
-  }
-
-  // Export handlers
-  async function handleExportContacts() {
-    setExportingContacts(true);
-    setExportMsg(null);
-    try {
-      const blob = await downloadContactsCsv();
-      triggerBlobDownload(blob, `contacts-${new Date().toISOString().slice(0, 10)}.csv`);
-      setExportMsg("Contacts exported successfully.");
-    } catch (err) {
-      setExportMsg(err instanceof Error ? err.message : "Export failed.");
-    } finally {
-      setExportingContacts(false);
-    }
-  }
-
-  async function handleExportDeals() {
-    setExportingDeals(true);
-    setExportMsg(null);
-    try {
-      const blob = await downloadDealsCsv();
-      triggerBlobDownload(blob, `deals-${new Date().toISOString().slice(0, 10)}.csv`);
-      setExportMsg("Deals exported successfully.");
-    } catch (err) {
-      setExportMsg(err instanceof Error ? err.message : "Export failed.");
-    } finally {
-      setExportingDeals(false);
-    }
-  }
-
-  const hasMappedField = Object.values(columnMap).some(Boolean);
+  const missing = FIELDS[entity].filter(({ name, required }) => required && !mapping[name]).map(({ name }) => name)
+  if (entity === 'contacts' && !mapping.first_name && !mapping.name) missing.push('first_name or name')
 
   return (
-    <section className="stack">
-
-      {/* ── EXPORT ─────────────────────────────────────────────────────── */}
-      <div className="panel-card">
-        <div className="form-header">
-          <div>
-            <h3>⬇️ Export Data</h3>
-            <p className="subtle-text">Download CRM data as UTF-8 CSV, scoped to your team.</p>
-          </div>
+    <Card title="Import">
+      <div className="form-grid">
+        <div className="field">
+          <label htmlFor="import-entity">What is in the file?</label>
+          <select
+            disabled={busy}
+            id="import-entity"
+            onChange={(event) => void inspect(event.target.value as Entity, file)}
+            value={entity}
+          >
+            {Object.keys(FIELDS).map((name) => (
+              <option key={name} value={name}>
+                {formatLabel(name)}
+              </option>
+            ))}
+          </select>
         </div>
-        {exportMsg && (
-          <p className="subtle-text" style={{ marginBottom: "12px", color: exportMsg.includes("failed") ? "#f43f5e" : "#10b981" }}>
-            {exportMsg}
-          </p>
-        )}
-        <div className="csv-export-row">
-          <button
-            className="csv-export-btn"
-            onClick={() => void handleExportContacts()}
-            disabled={exportingContacts}
-            type="button"
-          >
-            <span className="csv-export-icon">👥</span>
-            <span>
-              <strong>{exportingContacts ? "Exporting…" : "Export Contacts"}</strong>
-              <small>All contacts with lead scores</small>
-            </span>
-          </button>
-          <button
-            className="csv-export-btn"
-            onClick={() => void handleExportDeals()}
-            disabled={exportingDeals}
-            type="button"
-          >
-            <span className="csv-export-icon">💼</span>
-            <span>
-              <strong>{exportingDeals ? "Exporting…" : "Export Deals"}</strong>
-              <small>All deals with stage & amount</small>
-            </span>
-          </button>
+        <div className="field">
+          <label htmlFor="import-file">CSV file</label>
+          <input
+            accept=".csv,text/csv"
+            disabled={busy}
+            id="import-file"
+            onChange={(event) => void inspect(entity, event.target.files?.[0] ?? null)}
+            type="file"
+          />
+          <small className="hint">At most 5 MB and 10,000 rows. The first row must contain the column names.</small>
         </div>
       </div>
 
-      {/* ── IMPORT ─────────────────────────────────────────────────────── */}
-      <div className="panel-card">
-        <div className="form-header">
-          <div>
-            <h3>📥 Import Contacts</h3>
-            <p className="subtle-text">Upload any CSV and map your columns to CRM fields. Duplicate emails are skipped automatically.</p>
+      {preview && (
+        <>
+          <h3>Match the columns ({preview.row_count} rows)</h3>
+          <div className="form-grid">
+            {FIELDS[entity].map(({ name, required }) => (
+              <div className="field" key={name}>
+                <label htmlFor={`map-${name}`}>
+                  {formatLabel(name)}
+                  {required && ' *'}
+                </label>
+                <select
+                  id={`map-${name}`}
+                  onChange={(event) => setMapping({ ...mapping, [name]: event.target.value })}
+                  value={mapping[name] ?? ''}
+                >
+                  <option value="">Not in the file</option>
+                  {preview.headers.map((header) => (
+                    <option key={header} value={header}>
+                      {header}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ))}
           </div>
-        </div>
-
-        {importError && (
-          <div className="csv-error-banner">{importError}</div>
-        )}
-
-        {/* Step 1: Upload */}
-        {!csvPreview && !importResult && (
-          <div className="csv-upload-zone">
-            <input
-              id="csv-file-input"
-              type="file"
-              accept=".csv,text/csv"
-              style={{ display: "none" }}
-              onChange={(e) => void handleFileChange(e)}
-            />
-            <label htmlFor="csv-file-input" className="csv-upload-label">
-              {previewing ? (
-                <span>⏳ Reading file…</span>
-              ) : (
-                <>
-                  <span className="csv-upload-icon">📂</span>
-                  <strong>Click to choose CSV file</strong>
-                  <small>UTF-8 encoded, any column names</small>
-                </>
-              )}
-            </label>
-          </div>
-        )}
-
-        {/* Step 2: Mapping + preview */}
-        {csvPreview && !importResult && (
-          <div className="csv-mapping-section">
-            <h4 style={{ marginBottom: "12px" }}>
-              Step 2 — Map your columns
-              <span className="subtle-text" style={{ fontWeight: 400, marginLeft: "8px" }}>
-                ({csvPreview.headers.length} columns detected)
-              </span>
-            </h4>
-
-            <div className="csv-mapping-grid">
-              {csvPreview.headers.map((header) => (
-                <div key={header} className="csv-mapping-row">
-                  <span className="csv-col-name" title={header}>{header}</span>
-                  <span className="csv-arrow">→</span>
-                  <select
-                    value={columnMap[header] ?? ""}
-                    onChange={(e) =>
-                      setColumnMap((prev) => ({ ...prev, [header]: e.target.value }))
-                    }
-                  >
-                    {CRM_FIELDS.map((f) => (
-                      <option key={f.value} value={f.value}>{f.label}</option>
+          {entity === 'contacts' && (
+            <p className="hint">Contacts without a consent column are imported as not having agreed to messages.</p>
+          )}
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  {preview.headers.map((header) => (
+                    <th key={header}>{header}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {preview.rows.map((row, index) => (
+                  <tr key={index}>
+                    {preview.headers.map((header) => (
+                      <td key={header}>{row[header]}</td>
                     ))}
-                  </select>
-                </div>
-              ))}
-            </div>
-
-            {/* Preview table */}
-            {csvPreview.preview.length > 0 && (
-              <div style={{ marginTop: "20px" }}>
-                <h4 style={{ marginBottom: "8px" }}>Preview (first {csvPreview.preview.length} rows)</h4>
-                <div className="table-wrap">
-                  <table className="data-table" style={{ fontSize: "12px" }}>
-                    <thead>
-                      <tr>
-                        {csvPreview.headers.map((h) => (
-                          <th key={h}>{h}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {csvPreview.preview.map((row, i) => (
-                        <tr key={i}>
-                          {csvPreview.headers.map((h) => (
-                            <td key={h}>{row[h] ?? ""}</td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-
-            <div className="form-actions" style={{ marginTop: "20px" }}>
-              <button
-                className="primary-button"
-                onClick={() => void handleImport()}
-                disabled={importing || !hasMappedField}
-                type="button"
-              >
-                {importing ? "⏳ Importing…" : "📥 Import Contacts"}
-              </button>
-              <button className="text-button" onClick={resetImport} type="button">
-                ✕ Cancel
-              </button>
-            </div>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
-        )}
-
-        {/* Step 3: Results */}
-        {importResult && (
-          <div className="csv-result-section">
-            <div className="csv-result-stats">
-              <div className="csv-result-stat" style={{ color: "#10b981" }}>
-                <strong>{importResult.created}</strong>
-                <small>Imported</small>
-              </div>
-              <div className="csv-result-stat" style={{ color: "#f59e0b" }}>
-                <strong>{importResult.skipped}</strong>
-                <small>Skipped (Duplicates)</small>
-              </div>
-              <div className="csv-result-stat" style={{ color: "#f43f5e" }}>
-                <strong>{importResult.failed}</strong>
-                <small>Failed</small>
-              </div>
-            </div>
-
-            {importResult.errors.length > 0 && (
-              <div style={{ marginTop: "16px" }}>
-                <h4 style={{ marginBottom: "8px", color: "#f59e0b" }}>
-                  ⚠️ Row Issues ({importResult.errors.length})
-                </h4>
-                <div className="table-wrap">
-                  <table className="data-table" style={{ fontSize: "12px" }}>
-                    <thead>
-                      <tr>
-                        <th>Row #</th>
-                        <th>Reason</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {importResult.errors.slice(0, 20).map((e: ImportRowError) => (
-                        <tr key={e.row_number}>
-                          <td>{e.row_number}</td>
-                          <td>{e.message}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-
-            <div className="form-actions" style={{ marginTop: "16px" }}>
-              <button className="primary-button" onClick={resetImport} type="button">
-                Import Another File
-              </button>
-            </div>
+          {missing.length > 0 && (
+            <p className="hint">Still needed: {missing.map((name) => formatLabel(name)).join(', ')}.</p>
+          )}
+          <div className="actions">
+            <Button disabled={busy || missing.length > 0} onClick={() => void start()} variant="primary">
+              {busy ? 'Importing…' : `Import ${preview.row_count} rows`}
+            </Button>
           </div>
-        )}
-      </div>
-    </section>
-  );
+        </>
+      )}
+
+      {result &&
+        (result.queued ? (
+          <p className="notice">This is a large file, so it is imported in the background. You will be notified.</p>
+        ) : (
+          <>
+            <h3>Result</h3>
+            <Details
+              items={[
+                ['Added', result.created],
+                ['Skipped (already there)', result.skipped],
+                ['Failed', result.failed],
+              ]}
+            />
+            {result.errors.length > 0 && (
+              <ul className="list">
+                {result.errors.map((error) => (
+                  <li key={error.row_number}>
+                    <strong>Row {error.row_number}</strong> {error.message}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
+        ))}
+    </Card>
+  )
 }

@@ -1,8 +1,9 @@
-"""Account service helpers."""
+"""Account service layer."""
 
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
 
 from fastapi import HTTPException, status
@@ -10,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models import Account, Deal, DealContactRole, Team
+from app.models import Account, Contact, Deal, DealContactRole
 from app.schemas.crm import (
     AccountActivitySummaryRead,
     AccountCreate,
@@ -19,165 +20,150 @@ from app.schemas.crm import (
     AccountDetailOpenDealRead,
     AccountDetailRead,
     AccountDetailStakeholderRead,
+    AccountUpdate,
 )
 from app.services.audit import log_audit
-
-DECIMAL_ZERO = Decimal("0.00")
+from app.services.lookups import require_in_team
 
 
 async def list_accounts(db: AsyncSession, *, team_id: UUID) -> list[Account]:
-    """Return all team-scoped accounts."""
-    result = await db.execute(
-        select(Account).where(Account.team_id == team_id).order_by(Account.created_at)
-    )
-    return list(result.scalars().all())
+    """Return all accounts."""
+    result = await db.execute(select(Account).where(Account.team_id == team_id).order_by(Account.created_at))
+    return list(result.scalars())
 
 
-async def get_account_detail_or_404(
-    db: AsyncSession,
-    account_id: UUID,
-    *,
-    team_id: UUID,
-) -> AccountDetailRead:
-    """Return a 360-degree account detail view scoped to the current team."""
-    result = await db.execute(
-        select(Account)
-        .options(
-            selectinload(Account.deals).selectinload(Deal.stage),
-            selectinload(Account.deals).selectinload(Deal.contact),
-            selectinload(Account.deals)
-            .selectinload(Deal.stakeholders)
-            .selectinload(DealContactRole.contact),
+async def get_account_detail(db: AsyncSession, account_id: UUID, *, team_id: UUID) -> AccountDetailRead:
+    """Return an account with its people, deals and totals."""
+    account = await require_in_team(db, Account, account_id, team_id=team_id)
+    deals = list(
+        await db.scalars(
+            select(Deal)
+            .options(
+                selectinload(Deal.stage),
+                selectinload(Deal.contact),
+                selectinload(Deal.stakeholders).selectinload(DealContactRole.contact),
+            )
+            .where(Deal.team_id == team_id, Deal.account_id == account_id)
+            .order_by(Deal.last_activity_at.desc())
         )
-        .where(Account.id == account_id, Account.team_id == team_id)
     )
-    account = result.scalar_one_or_none()
-    if account is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found.")
+    linked = await db.scalars(select(Contact).where(Contact.team_id == team_id, Contact.account_id == account_id))
+    people = {contact.id: contact for contact in linked}
+    for deal in deals:
+        for contact in (deal.contact, *(stakeholder.contact for stakeholder in deal.stakeholders)):
+            if contact is not None:
+                people.setdefault(contact.id, contact)
 
-    contact_map: dict[UUID, AccountDetailContactRead] = {}
-    open_deals: list[AccountDetailOpenDealRead] = []
-    closed_deals: list[AccountDetailClosedDealRead] = []
-    stakeholders: list[AccountDetailStakeholderRead] = []
-    pipeline_value = DECIMAL_ZERO
-    won_value = DECIMAL_ZERO
-    last_activity_candidates = [account.updated_at]
-
-    for deal in sorted(account.deals, key=lambda item: item.updated_at, reverse=True):
-        stage_name = deal.stage.name if deal.stage else "Unknown"
-        last_activity_candidates.append(deal.updated_at)
-
-        if deal.contact is not None:
-            contact_map.setdefault(
-                deal.contact.id,
-                AccountDetailContactRead(
-                    id=deal.contact.id,
-                    first_name=deal.contact.first_name,
-                    last_name=deal.contact.last_name,
-                    email=deal.contact.email,
-                    phone=deal.contact.phone,
-                ),
-            )
-            last_activity_candidates.append(deal.contact.updated_at)
-
-        for stakeholder in deal.stakeholders:
-            if stakeholder.contact is None:
-                continue
-            contact_map.setdefault(
-                stakeholder.contact.id,
-                AccountDetailContactRead(
-                    id=stakeholder.contact.id,
-                    first_name=stakeholder.contact.first_name,
-                    last_name=stakeholder.contact.last_name,
-                    email=stakeholder.contact.email,
-                    phone=stakeholder.contact.phone,
-                ),
-            )
-            stakeholders.append(
-                AccountDetailStakeholderRead(
-                    deal_name=deal.name,
-                    contact_name=f"{stakeholder.contact.first_name} {stakeholder.contact.last_name}",
-                    role=stakeholder.role,
-                )
-            )
-            last_activity_candidates.append(stakeholder.updated_at)
-            last_activity_candidates.append(stakeholder.contact.updated_at)
-
-        if deal.stage and deal.stage.is_closed:
-            closed_deals.append(
-                AccountDetailClosedDealRead(
-                    id=deal.id,
-                    name=deal.name,
-                    amount=deal.amount,
-                    stage=stage_name,
-                    updated_at=deal.updated_at,
-                )
-            )
-            if stage_name.lower() == "won" and deal.amount is not None:
-                won_value += Decimal(str(deal.amount))
-        else:
-            open_deals.append(
-                AccountDetailOpenDealRead(
-                    id=deal.id,
-                    name=deal.name,
-                    amount=deal.amount,
-                    stage=stage_name,
-                    probability=deal.probability,
-                    expected_close_date=deal.expected_close_date,
-                )
-            )
-            if deal.amount is not None:
-                pipeline_value += Decimal(str(deal.amount))
-
-    contacts = sorted(contact_map.values(), key=lambda item: (item.first_name.lower(), item.last_name.lower(), item.email.lower()))
-    stakeholders.sort(key=lambda item: (item.deal_name.lower(), item.contact_name.lower(), item.role))
-
+    open_deals = [deal for deal in deals if not deal.stage.is_closed]
+    closed_deals = [deal for deal in deals if deal.stage.is_closed]
+    won_deals = [deal for deal in closed_deals if deal.stage.name.lower() == "won"]
     return AccountDetailRead(
         id=account.id,
         name=account.name,
         website=account.domain,
         industry=account.industry,
-        size=None,
         created_at=account.created_at,
-        contacts=contacts,
-        open_deals=open_deals,
-        closed_deals=closed_deals,
-        stakeholders=stakeholders,
+        contacts=[
+            AccountDetailContactRead(
+                id=contact.id,
+                first_name=contact.first_name,
+                last_name=contact.last_name,
+                email=contact.email,
+                phone=contact.phone,
+            )
+            for contact in sorted(people.values(), key=lambda item: item.full_name.lower())
+        ],
+        open_deals=[
+            AccountDetailOpenDealRead(
+                id=deal.id,
+                name=deal.name,
+                amount=deal.amount,
+                stage=deal.stage.name,
+                probability=deal.probability,
+                expected_close_date=deal.expected_close_date,
+            )
+            for deal in open_deals
+        ],
+        closed_deals=[
+            AccountDetailClosedDealRead(
+                id=deal.id, name=deal.name, amount=deal.amount, stage=deal.stage.name, closed_at=deal.closed_at
+            )
+            for deal in closed_deals
+        ],
+        stakeholders=[
+            AccountDetailStakeholderRead(
+                deal_name=deal.name, contact_name=stakeholder.contact.full_name, role=stakeholder.role
+            )
+            for deal in deals
+            for stakeholder in deal.stakeholders
+        ],
         activity_summary=AccountActivitySummaryRead(
-            total_contacts=len(contacts),
+            total_contacts=len(people),
             total_open_deals=len(open_deals),
-            pipeline_value=pipeline_value.quantize(Decimal("0.01")),
-            won_value=won_value.quantize(Decimal("0.01")),
-            last_activity_at=max((value for value in last_activity_candidates if value is not None), default=None),
+            pipeline_value=_total(open_deals),
+            won_value=_total(won_deals),
+            last_activity_at=max((deal.last_activity_at for deal in deals), default=None),
         ),
     )
 
 
 async def create_account(
-    db: AsyncSession,
-    payload: AccountCreate,
-    *,
-    team_id: UUID,
-    actor_id: str | None = None,
+    db: AsyncSession, payload: AccountCreate, *, team_id: UUID, actor_id: str | None = None
 ) -> Account:
-    """Create an account for a team."""
-    team = await db.get(Team, team_id)
-    if team is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Team not found.")
-
+    """Create an account."""
     account = Account(team_id=team_id, **payload.model_dump())
     db.add(account)
     await db.flush()
+    await _audit(db, account, "account.created", actor_id=actor_id)
+    await db.commit()
+    return account
+
+
+async def update_account(
+    db: AsyncSession, account_id: UUID, payload: AccountUpdate, *, team_id: UUID, actor_id: str | None = None
+) -> Account:
+    """Change an account."""
+    account = await require_in_team(db, Account, account_id, team_id=team_id)
+    changes = payload.model_dump(exclude_unset=True)
+    for field, value in changes.items():
+        setattr(account, field, value)
+    await _audit(db, account, "account.updated", actor_id=actor_id, updated_fields=sorted(changes))
+    await db.commit()
+    return account
+
+
+async def delete_account(db: AsyncSession, account_id: UUID, *, team_id: UUID, actor_id: str | None = None) -> None:
+    """Delete an account. Its contacts stay, without the link."""
+    account = await require_in_team(db, Account, account_id, team_id=team_id)
+    only_party = await db.scalar(
+        select(Deal.id)
+        .where(Deal.team_id == team_id, Deal.account_id == account_id, Deal.contact_id.is_(None))
+        .limit(1)
+    )
+    if only_party is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This account is the only party on a deal. Delete the deal or link it to a contact first.",
+        )
+    await _audit(db, account, "account.deleted", actor_id=actor_id)
+    await db.delete(account)
+    await db.commit()
+
+
+def _total(deals: list[Deal]) -> Decimal:
+    return sum((deal.amount for deal in deals if deal.amount is not None), start=Decimal("0.00"))
+
+
+async def _audit(
+    db: AsyncSession, account: Account, action: str, *, actor_id: str | None = None, **metadata: Any
+) -> None:
     await log_audit(
         db,
-        action="account.created",
+        action=action,
         entity_type="account",
         entity_id=str(account.id),
         actor_type="user",
-        team_id=team_id,
         actor_id=actor_id,
-        metadata={"name": account.name},
+        team_id=account.team_id,
+        metadata={"name": account.name, **metadata},
     )
-    await db.commit()
-    await db.refresh(account)
-    return account

@@ -5,6 +5,7 @@ from app.models.agent_approval import AgentApproval
 from app.models.agent_run import AgentRun
 from app.models.audit_log import AuditLog
 from app.models.automation import AutomationRule
+from app.models.compliance import ComplianceCheck, ConsentRecord
 from app.models.contact import Contact
 from app.models.deal import Deal
 from app.models.deal_contact_role import DealContactRole
@@ -24,10 +25,12 @@ from app.models.user import User, UserRole
 
 __all__ = [
     "Account",
-    "AutomationRule",
     "AgentApproval",
     "AgentRun",
     "AuditLog",
+    "AutomationRule",
+    "ComplianceCheck",
+    "ConsentRecord",
     "Contact",
     "Deal",
     "DealContactRole",

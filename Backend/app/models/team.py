@@ -1,7 +1,9 @@
 """Team model."""
 
+from __future__ import annotations
+
 from sqlalchemy import String
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db import Base
 from app.models.mixins import TimestampMixin, UUIDPrimaryKeyMixin
@@ -13,45 +15,7 @@ class Team(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "teams"
 
     name: Mapped[str] = mapped_column(String(255), nullable=False)
-    timezone: Mapped[str] = mapped_column(String(100), nullable=False)
-
-    users: Mapped[list["User"]] = relationship(
-        "User",
-        back_populates="team",
-        cascade="all, delete-orphan",
-    )
-    contacts: Mapped[list["Contact"]] = relationship(
-        "Contact",
-        back_populates="team",
-        cascade="all, delete-orphan",
-    )
-    accounts: Mapped[list["Account"]] = relationship(
-        "Account",
-        back_populates="team",
-        cascade="all, delete-orphan",
-    )
-    deal_stages: Mapped[list["DealStage"]] = relationship(
-        "DealStage",
-        back_populates="team",
-        cascade="all, delete-orphan",
-    )
-    deals: Mapped[list["Deal"]] = relationship(
-        "Deal",
-        back_populates="team",
-        cascade="all, delete-orphan",
-    )
-    products: Mapped[list["Product"]] = relationship(
-        "Product",
-        back_populates="team",
-        cascade="all, delete-orphan",
-    )
-    deal_line_items: Mapped[list["DealLineItem"]] = relationship(
-        "DealLineItem",
-        back_populates="team",
-        cascade="all, delete-orphan",
-    )
-    documents: Mapped[list["Document"]] = relationship(
-        "Document",
-        back_populates="team",
-        cascade="all, delete-orphan",
-    )
+    timezone: Mapped[str] = mapped_column(String(100), nullable=False, default="UTC")
+    # CAN-SPAM requires a physical postal address in every commercial email.
+    postal_address: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    email_signature: Mapped[str | None] = mapped_column(String(1000), nullable=True)

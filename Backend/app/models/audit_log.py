@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from sqlalchemy import JSON, ForeignKey, String
+from sqlalchemy import JSON, ForeignKey, Index, String
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import Uuid
 
@@ -16,6 +16,10 @@ class AuditLog(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     """Audit trail entry for important CRM and AI actions."""
 
     __tablename__ = "audit_logs"
+    __table_args__ = (
+        Index("ix_audit_logs_team_created", "team_id", "created_at"),
+        Index("ix_audit_logs_entity", "entity_type", "entity_id"),
+    )
 
     team_id: Mapped[UUID | None] = mapped_column(
         Uuid,

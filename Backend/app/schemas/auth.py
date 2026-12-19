@@ -2,11 +2,13 @@
 
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class MeResponse(BaseModel):
-    """Current authenticated user/team context."""
+    """Current authenticated user and team."""
+
+    model_config = ConfigDict(from_attributes=True)
 
     user_id: str
     email: str

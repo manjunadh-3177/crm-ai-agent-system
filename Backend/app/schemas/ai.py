@@ -1,22 +1,12 @@
 """Schemas for AI gateway endpoints."""
 
 from datetime import date, datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-
-class AITestRequest(BaseModel):
-    """Request body for the AI test endpoint."""
-
-    prompt: str = Field(min_length=1)
-
-
-class AITestResponse(BaseModel):
-    """Normalized response from the AI test endpoint."""
-
-    response: str
+from app.schemas.crm import Moment, Timezone
 
 
 class LeadSummaryRequest(BaseModel):
@@ -31,29 +21,42 @@ class LeadSummaryResponse(BaseModel):
 
     summary: str
     recommended_next_action: str
-    priority: str
+    priority: Literal["low", "medium", "high"]
+
+    @field_validator("priority", mode="before")
+    @classmethod
+    def normalize_priority(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) else value
 
 
 class DraftEmailRequest(BaseModel):
-    """Request body for email draft generation."""
+    """Draft an email for a deal, or for a contact without a deal."""
 
-    contact_id: UUID
+    contact_id: UUID | None = None
     deal_id: UUID | None = None
 
 
-class DraftEmailResponse(BaseModel):
-    """Normalized email draft response."""
+class DraftContent(BaseModel):
+    """Message text written by the OutreachAgent or a person."""
 
+    subject: str = Field(min_length=1, max_length=255)
+    body: str = Field(min_length=1)
+
+
+class DraftEmailResponse(BaseModel):
+    """A stored draft and the approval that guards it."""
+
+    approval_id: UUID
     subject: str
     body: str
-    tone: str
+    warnings: list[str] = Field(default_factory=list)
 
 
 class DraftEmailUpdateRequest(BaseModel):
     """Manual edits to an existing email draft."""
 
     subject: str = Field(min_length=1, max_length=255)
-    body: str = Field(min_length=1)
+    body: str = Field(min_length=1, max_length=20000)
 
 
 class ContactMemoryResponse(BaseModel):
@@ -110,7 +113,7 @@ class ForecastMetricsResponse(BaseModel):
 
 
 class ForecastInsightResponse(BaseModel):
-    """Forecast manager guidance produced by the ForecastAgent."""
+    """Forecast manager guidance for managers."""
 
     summary: str
     risks: list[str]
@@ -129,16 +132,18 @@ class ForecastInsightEnvelope(BaseModel):
 
 
 class ApprovalDecisionRequest(BaseModel):
-    """Optional notes for approving or rejecting a draft."""
+    """Decision on a draft. The channel applies only when approving."""
 
     notes: str | None = Field(default=None, max_length=1000)
+    channel: Literal["email", "sms"] = "email"
 
 
 class AgentApprovalListItem(BaseModel):
     """Approval queue item for the UI."""
 
     id: UUID
-    type: Literal["email"]
+    type: Literal["email", "sms"]
+    source: str
     status: Literal["pending", "approved", "rejected"]
     contact_id: UUID
     deal_id: UUID | None = None
@@ -160,7 +165,7 @@ class AgentApprovalDecisionResponse(BaseModel):
     """Approval decision result."""
 
     id: UUID
-    status: Literal["approved", "rejected"]
+    status: Literal["pending", "approved", "rejected"]
     decided_at: datetime | None = None
     decision_notes: str | None = None
     executed_at: datetime | None = None
@@ -169,37 +174,22 @@ class AgentApprovalDecisionResponse(BaseModel):
     execution_detail: str | None = None
 
 
-class NurtureGenerateRequest(BaseModel):
-    """Manual nurture trigger request."""
+class WorkflowOutcomeResponse(BaseModel):
+    """Result of starting or running an agent workflow."""
 
-    contact_id: UUID | None = None
-    deal_id: UUID | None = None
-
-
-class NurtureGenerateResponse(BaseModel):
-    """Outcome from a nurture generation attempt."""
-
-    status: str
-    approval_id: str | None = None
-    reason: str | None = None
+    status: Literal["completed", "awaiting_approval", "failed"]
+    approval_id: UUID | None = None
+    message: str
 
 
-class NurturePendingItem(BaseModel):
-    """Pending nurture approval mapping."""
+class ResearchInsights(BaseModel):
+    """What the LeadIntelligenceAgent infers from CRM data."""
 
-    approval_id: str
-    contact_id: str
-    deal_id: str | None = None
-    created_at: str
-
-
-class NurtureStatusResponse(BaseModel):
-    """Pending nurture approval status for the UI."""
-
-    pending_count: int
-    pending_contact_ids: list[str]
-    pending_deal_ids: list[str]
-    pending_items: list[NurturePendingItem]
+    research_summary: str
+    industry: str = "Unknown"
+    company_size_guess: str = "unknown"
+    outreach_angle: str
+    confidence_score: int = Field(default=0, ge=0, le=100)
 
 
 class SchedulerSuggestRequest(BaseModel):
@@ -208,11 +198,11 @@ class SchedulerSuggestRequest(BaseModel):
     contact_id: UUID | None = None
     deal_id: UUID | None = None
     duration_minutes: int = Field(default=30, ge=15, le=120)
-    timezone: str = Field(default="UTC", max_length=100)
+    timezone: Timezone = "UTC"
 
 
 class SchedulerSuggestedSlot(BaseModel):
-    """Suggested slot from the scheduler agent."""
+    """Suggested slot for a meeting."""
 
     starts_at: datetime
     ends_at: datetime
@@ -250,6 +240,21 @@ class SchedulerBookRequest(BaseModel):
 
     contact_id: UUID | None = None
     deal_id: UUID | None = None
-    starts_at: datetime
+    starts_at: Moment
     duration_minutes: int = Field(default=30, ge=15, le=120)
-    timezone: str = Field(default="UTC", max_length=100)
+    timezone: Timezone = "UTC"
+
+
+class AssistantRequest(BaseModel):
+    """A question for the CRM assistant."""
+
+    message: str = Field(min_length=1, max_length=2000)
+
+
+class AssistantResponse(BaseModel):
+    """The assistant's answer plus data for the UI."""
+
+    intent: str
+    answer: str
+    data: dict[str, Any] = Field(default_factory=dict)
+    suggested_actions: list[str] = Field(default_factory=list)

@@ -1,1 +1,1 @@
-# Acufy CRM — External Provider Abstractions
+"""Adapters for external services."""

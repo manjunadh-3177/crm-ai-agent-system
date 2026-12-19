@@ -1,34 +1,32 @@
+import { Auth0Provider } from '@auth0/auth0-react'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Auth0Provider } from '@auth0/auth0-react'
-import './index.css'
-import App from './App.tsx'
+import { SignedInApp, Workspace } from './App'
+import { navigate } from './lib/router'
+import './styles.css'
 
-const domain = import.meta.env.VITE_AUTH0_DOMAIN || "demo-domain.auth0.com";
-const clientId = import.meta.env.VITE_AUTH0_CLIENT_ID || "demo-client-id";
-const audience = import.meta.env.VITE_AUTH0_AUDIENCE || "https://timesheet-api.example.com";
+const domain = import.meta.env.VITE_AUTH0_DOMAIN
+const clientId = import.meta.env.VITE_AUTH0_CLIENT_ID
 
-const onRedirectCallback = (appState: any) => {
-  window.history.replaceState(
-    {},
-    document.title,
-    appState?.returnTo || window.location.pathname
-  );
-};
-
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
+const app =
+  domain && clientId ? (
     <Auth0Provider
-      domain={domain}
-      clientId={clientId}
       authorizationParams={{
         redirect_uri: window.location.origin,
-        audience: audience,
+        audience: import.meta.env.VITE_AUTH0_AUDIENCE || undefined,
       }}
-      onRedirectCallback={onRedirectCallback}
       cacheLocation="localstorage"
+      clientId={clientId}
+      domain={domain}
+      onRedirectCallback={(appState) => navigate(appState?.returnTo ?? '/', { replace: true })}
+      useRefreshTokens
+      useRefreshTokensFallback
     >
-      <App />
+      <SignedInApp />
     </Auth0Provider>
-  </StrictMode>,
-)
+  ) : (
+    // Without Auth0 settings this is the demo, which needs a backend with AUTH_DISABLED=true.
+    <Workspace />
+  )
+
+createRoot(document.getElementById('root')!).render(<StrictMode>{app}</StrictMode>)

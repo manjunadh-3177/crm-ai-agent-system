@@ -1,170 +1,88 @@
-import type { PageProps } from "../types/appState";
-import { formatCurrency } from "../lib/formatters";
+import { useState } from 'react'
+import { DataTable } from '../components/DataTable'
+import { FormDialog } from '../components/EntityForm'
+import { Async, Button, ConfirmButton, Page } from '../components/ui'
+import { api } from '../lib/api'
+import { formatBulk, formatMoney } from '../lib/format'
+import { productFields } from '../lib/forms'
+import { useQuery } from '../lib/query'
+import type { BulkResult, Product } from '../lib/types'
 
-export function ProductsPage({
-  data,
-  loading,
-  productForm,
-  productSubmitting,
-  bulkSubmitting,
-  onProductFormChange,
-  onCreateOrUpdateProduct,
-  onEditProduct,
-  onDeleteProduct,
-  onBulkDeleteProducts,
-  editingProductId,
-  selectedProductIds,
-  onSelectedProductIdsChange,
-}: PageProps) {
+export default function ProductsPage() {
+  const products = useQuery<Product[]>('/products')
+  const [editing, setEditing] = useState<Product | 'new' | null>(null)
+  const product = editing === 'new' || editing === null ? undefined : editing
+
   return (
-    <section className="stack">
-      <form className="panel-card form-card" onSubmit={onCreateOrUpdateProduct}>
-        <div className="form-header">
-          <h3>{editingProductId ? "Edit Product" : "New Product"}</h3>
-        </div>
-        <div className="form-grid">
-          <label>
-            Name
-            <input
-              required
-              value={productForm.name}
-              onChange={(event) => onProductFormChange((current) => ({ ...current, name: event.target.value }))}
-            />
-          </label>
-          <label>
-            SKU
-            <input
-              required
-              value={productForm.sku}
-              onChange={(event) => onProductFormChange((current) => ({ ...current, sku: event.target.value }))}
-            />
-          </label>
-          <label>
-            Price
-            <input
-              required
-              min="0"
-              step="0.01"
-              type="number"
-              value={productForm.price}
-              onChange={(event) => onProductFormChange((current) => ({ ...current, price: event.target.value }))}
-            />
-          </label>
-          <label>
-            Currency
-            <input
-              maxLength={3}
-              value={productForm.currency}
-              onChange={(event) => onProductFormChange((current) => ({ ...current, currency: event.target.value }))}
-            />
-          </label>
-          <label className="full-span">
-            Description
-            <textarea
-              rows={3}
-              value={productForm.description}
-              onChange={(event) =>
-                onProductFormChange((current) => ({ ...current, description: event.target.value }))
-              }
-            />
-          </label>
-        </div>
-        <div className="form-actions">
-          <button className="primary-button" disabled={productSubmitting} type="submit">
-            {productSubmitting ? "Saving..." : editingProductId ? "Update Product" : "Create Product"}
-          </button>
-        </div>
-      </form>
-
-      <div className="panel-card">
-        <div className="form-header bulk-toolbar">
-          <div>
-            <h3>📦 Products</h3>
-            <p className="subtle-text">{selectedProductIds.length} selected</p>
-          </div>
-          <button
-            className="text-button danger"
-            disabled={selectedProductIds.length === 0 || bulkSubmitting === "products"}
-            onClick={() => void onBulkDeleteProducts()}
-            type="button"
-          >
-            {bulkSubmitting === "products" ? "🗑️ Deleting..." : "🗑️ Bulk Delete"}
-          </button>
-        </div>
-        <div className="table-wrap">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>
-                  <input
-                    checked={data.products.length > 0 && selectedProductIds.length === data.products.length}
-                    onChange={(event) =>
-                      onSelectedProductIdsChange(event.target.checked ? data.products.map((product) => product.id) : [])
-                    }
-                    type="checkbox"
-                  />
-                </th>
-                <th>Name</th>
-                <th>SKU</th>
-                <th>Price</th>
-                <th>Description</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading ? (
-                <tr>
-                  <td className="empty-cell" colSpan={6}>
-                    Loading products...
-                  </td>
-                </tr>
-              ) : data.products.length === 0 ? (
-                <tr>
-                  <td className="empty-cell" colSpan={6}>
-                    No products yet.
-                  </td>
-                </tr>
-              ) : (
-                data.products.map((product) => (
-                  <tr key={product.id}>
-                    <td>
-                      <input
-                        checked={selectedProductIds.includes(product.id)}
-                        onChange={(event) =>
-                          onSelectedProductIdsChange((current) =>
-                            event.target.checked
-                              ? [...current, product.id]
-                              : current.filter((id) => id !== product.id),
-                          )
-                        }
-                        type="checkbox"
-                      />
-                    </td>
-                    <td>{product.name}</td>
-                    <td>{product.sku}</td>
-                    <td>{formatCurrency(product.price, product.currency)}</td>
-                    <td>{product.description ?? "-"}</td>
-                    <td>
-                      <div className="action-row">
-                        <button className="text-button" onClick={() => onEditProduct(product)} type="button">
-                          Edit
-                        </button>
-                        <button
-                          className="text-button danger"
-                          onClick={() => void onDeleteProduct(product.id)}
-                          type="button"
-                        >
-                          🗑️ Delete
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-  );
+    <Page
+      actions={
+        <Button onClick={() => setEditing('new')} variant="primary">
+          Add product
+        </Button>
+      }
+      subtitle="Products are the line items of deals and proposals."
+      title="Products"
+    >
+      <Async query={products}>
+        {(items) => (
+          <DataTable
+            bulkActions={(ids, clear) => (
+              <ConfirmButton
+                action={() => api.post<BulkResult>('/products/bulk-delete', { ids })}
+                done={(result) => formatBulk(result, 'deleted')}
+                onDone={clear}
+                question={`This deletes ${ids.length} products. Products that are used in a deal are kept.`}
+                small
+              >
+                Delete
+              </ConfirmButton>
+            )}
+            columns={[
+              {
+                header: 'Name',
+                render: (item) => (
+                  <>
+                    <strong>{item.name}</strong>
+                    {item.description && <small className="block">{item.description}</small>}
+                  </>
+                ),
+                sortBy: (item) => item.name,
+              },
+              { header: 'SKU', render: (item) => item.sku, sortBy: (item) => item.sku },
+              {
+                header: 'Price',
+                numeric: true,
+                render: (item) => formatMoney(item.price, item.currency),
+                sortBy: (item) => Number(item.price),
+              },
+              {
+                header: '',
+                render: (item) => (
+                  <Button label={`Edit ${item.name}`} onClick={() => setEditing(item)} small>
+                    Edit
+                  </Button>
+                ),
+              },
+            ]}
+            empty="No products yet."
+            rows={items}
+            searchText={(item) => [item.name, item.sku, item.description].join(' ')}
+          />
+        )}
+      </Async>
+      {editing && (
+        <FormDialog
+          done="Product saved."
+          fields={productFields(product)}
+          mode={product ? 'edit' : 'create'}
+          onClose={() => setEditing(null)}
+          onSubmit={(values) =>
+            product ? api.patch(`/products/${product.id}`, values) : api.post('/products', values)
+          }
+          submitLabel="Save"
+          title={product ? 'Edit product' : 'Add product'}
+        />
+      )}
+    </Page>
+  )
 }

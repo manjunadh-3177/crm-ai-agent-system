@@ -1,26 +1,44 @@
-"""Factory for selecting the configured email provider."""
+"""Select the configured messaging providers."""
 
 from __future__ import annotations
 
-from fastapi import HTTPException, status
+from pydantic import SecretStr
 
 from app.core.config import get_settings
-from app.providers.messaging.base import EmailProvider
-from app.providers.messaging.console import ConsoleEmailProvider
-from app.providers.messaging.stub import StubEmailProvider
+from app.providers.messaging.base import EmailProvider, SmsProvider
+from app.providers.messaging.resend import ResendEmailProvider
+from app.providers.messaging.stub import StubEmailProvider, StubSmsProvider
+from app.providers.messaging.twilio import TwilioSmsProvider
+
+
+class ProviderNotConfiguredError(RuntimeError):
+    """A real provider was selected without the settings it needs."""
+
+
+def _required(value: SecretStr | str | None, name: str) -> str:
+    raw = value.get_secret_value() if isinstance(value, SecretStr) else value
+    if not raw or not raw.strip():
+        raise ProviderNotConfiguredError(f"{name} is not configured.")
+    return raw.strip()
 
 
 def get_email_provider() -> EmailProvider:
-    """Return the configured email provider implementation."""
     settings = get_settings()
-    provider_name = settings.email_provider.lower()
+    if settings.email_provider == "resend":
+        return ResendEmailProvider(
+            api_key=_required(settings.resend_api_key, "RESEND_API_KEY"),
+            from_email=_required(settings.email_from, "EMAIL_FROM"),
+            redirect_to=settings.email_redirect_to,
+        )
+    return StubEmailProvider()
 
-    if provider_name == "stub":
-        return StubEmailProvider()
-    if provider_name == "console":
-        return ConsoleEmailProvider()
 
-    raise HTTPException(
-        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        detail=f"Unsupported EMAIL_PROVIDER: {settings.email_provider}",
-    )
+def get_sms_provider() -> SmsProvider:
+    settings = get_settings()
+    if settings.sms_provider == "twilio":
+        return TwilioSmsProvider(
+            account_sid=_required(settings.twilio_account_sid, "TWILIO_ACCOUNT_SID"),
+            auth_token=_required(settings.twilio_auth_token, "TWILIO_AUTH_TOKEN"),
+            from_number=_required(settings.twilio_phone_number, "TWILIO_PHONE_NUMBER"),
+        )
+    return StubSmsProvider()

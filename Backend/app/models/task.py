@@ -1,6 +1,9 @@
 """Task model."""
 
+from __future__ import annotations
+
 from datetime import datetime
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import DateTime, ForeignKey, String
@@ -9,6 +12,11 @@ from sqlalchemy.types import Uuid
 
 from app.core.db import Base
 from app.models.mixins import TimestampMixin, UUIDPrimaryKeyMixin
+
+if TYPE_CHECKING:
+    from app.models.account import Account
+    from app.models.contact import Contact
+    from app.models.deal import Deal
 
 
 class Task(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -20,6 +28,7 @@ class Task(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Uuid,
         ForeignKey("teams.id", ondelete="CASCADE"),
         nullable=False,
+        index=True,
     )
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(String(2000), nullable=True)
@@ -32,6 +41,8 @@ class Task(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )  # open, done, cancelled
 
     assigned_user_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Set by agents so a repeated signal does not create a second open task.
+    agent_key: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
     contact_id: Mapped[UUID | None] = mapped_column(
         Uuid,
@@ -49,7 +60,6 @@ class Task(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=True,
     )
 
-    team: Mapped["Team"] = relationship("Team")
-    contact: Mapped["Contact | None"] = relationship("Contact")
-    deal: Mapped["Deal | None"] = relationship("Deal")
-    account: Mapped["Account | None"] = relationship("Account")
+    contact: Mapped[Contact | None] = relationship("Contact")
+    deal: Mapped[Deal | None] = relationship("Deal")
+    account: Mapped[Account | None] = relationship("Account")

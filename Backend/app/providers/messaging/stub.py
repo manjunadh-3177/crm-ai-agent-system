@@ -1,30 +1,24 @@
-"""Stub email provider for safe local development."""
+"""Providers that simulate delivery, for development and demos."""
 
 from __future__ import annotations
 
 import logging
 from uuid import uuid4
 
-from app.providers.messaging.base import EmailProvider, EmailSendResult
+from app.providers.messaging.base import EmailContent, SendResult
 
-logger = logging.getLogger("acufy.providers.email.stub")
+logger = logging.getLogger("acufy.providers.stub")
 
 
-class StubEmailProvider(EmailProvider):
-    """No-op provider that logs sends and returns fake success."""
+class StubEmailProvider:
+    async def send_email(self, *, to: str, content: EmailContent, idempotency_key: str) -> SendResult:
+        logger.info("Simulated email to %s: %s (%s)", to, content.subject, idempotency_key)
+        return SendResult(True, "stub", f"stub-{uuid4()}", "Simulated delivery. No email was sent.")
 
-    async def send_email(self, to_email: str, subject: str, body: str) -> EmailSendResult:
-        message_id = f"stub-{uuid4()}"
-        logger.info(
-            "STUB EMAIL send to=%s subject=%s message_id=%s body_preview=%s",
-            to_email,
-            subject,
-            message_id,
-            body[:120].replace("\n", " "),
-        )
-        return EmailSendResult(
-            success=True,
-            message_id=message_id,
-            provider="stub",
-            detail="Email send simulated in stub mode.",
-        )
+
+class StubSmsProvider:
+    from_number = "+15005550006"
+
+    async def send_sms(self, *, to: str, body: str) -> SendResult:
+        logger.info("Simulated SMS to %s (%d characters)", to, len(body))
+        return SendResult(True, "stub", f"stub-{uuid4()}", "Simulated delivery. No text was sent.")

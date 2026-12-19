@@ -1,6 +1,9 @@
 """Meeting model."""
 
+from __future__ import annotations
+
 from datetime import datetime
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, String
@@ -9,6 +12,11 @@ from sqlalchemy.types import Uuid
 
 from app.core.db import Base
 from app.models.mixins import TimestampMixin, UUIDPrimaryKeyMixin
+
+if TYPE_CHECKING:
+    from app.models.account import Account
+    from app.models.contact import Contact
+    from app.models.deal import Deal
 
 
 class Meeting(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -23,6 +31,7 @@ class Meeting(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Uuid,
         ForeignKey("teams.id", ondelete="CASCADE"),
         nullable=False,
+        index=True,
     )
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(String(2000), nullable=True)
@@ -54,7 +63,6 @@ class Meeting(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=True,
     )
 
-    team: Mapped["Team"] = relationship("Team")
-    contact: Mapped["Contact | None"] = relationship("Contact")
-    deal: Mapped["Deal | None"] = relationship("Deal")
-    account: Mapped["Account | None"] = relationship("Account")
+    contact: Mapped[Contact | None] = relationship("Contact")
+    deal: Mapped[Deal | None] = relationship("Deal")
+    account: Mapped[Account | None] = relationship("Account")

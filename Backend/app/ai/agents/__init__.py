@@ -1,21 +1,15 @@
-"""AI agent exports."""
+"""The five CRM agents.
 
-from app.ai.agents.compliance_agent import run_compliance_agent
-from app.ai.agents.draft_agent import run_draft_agent
-from app.ai.agents.followup_agent import SUPPORTED_EVENTS, run_followup_agent
-from app.ai.agents.forecast_agent import generate_forecast
-from app.ai.agents.opportunity_watch_agent import run_opportunity_watch
-from app.ai.agents.proposal_agent import run_proposal_agent
-from app.ai.agents.research_agent import research_account, research_contact
+Agents decide and write text. They never send anything: ``app.ai.workflows`` runs them and
+stops at an approval, and only ``app.services.delivery`` can contact a customer.
+"""
 
-__all__ = [
-    "SUPPORTED_EVENTS",
-    "generate_forecast",
-    "run_compliance_agent",
-    "run_draft_agent",
-    "run_followup_agent",
-    "run_opportunity_watch",
-    "run_proposal_agent",
-    "research_account",
-    "research_contact",
-]
+LEAD_INTELLIGENCE = "LeadIntelligenceAgent"
+OUTREACH = "OutreachAgent"
+DEAL_COACH = "DealCoachAgent"
+PROPOSAL = "ProposalAgent"
+COMPLIANCE = "ComplianceAgent"
+
+AGENT_NAMES = (LEAD_INTELLIGENCE, OUTREACH, DEAL_COACH, PROPOSAL, COMPLIANCE)
+
+__all__ = ["AGENT_NAMES", "COMPLIANCE", "DEAL_COACH", "LEAD_INTELLIGENCE", "OUTREACH", "PROPOSAL"]
