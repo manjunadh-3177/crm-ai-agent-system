@@ -1,180 +1,174 @@
-"""Twilio-backed SMS service layer."""
+"""SMS conversations: sending, the inbox and the inbound Twilio webhook."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import logging
 from datetime import UTC, datetime
 from uuid import UUID
 
-import httpx
-from fastapi import HTTPException, Request, Response, status
-from sqlalchemy import desc, or_, select
+from fastapi import HTTPException, Request, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.ai.agents.lead_qualifier_agent import run_lead_qualifier
-from app.ai.agents.proposal_agent import run_proposal_agent
-from app.ai.agents.scheduler_agent import suggest_slots
+from app.ai.agents.compliance import check_message, record_check
 from app.core.config import get_settings
+from app.core.db import AsyncSessionLocal, tenant_session
 from app.events import emit_event
-from app.models import Contact, Deal, SMSMessage, Team
-from app.schemas.crm import (
-    SMSAssignContactRequest,
-    SMSCreateTaskRequest,
-    SMSMessageSend,
-    TaskCreate,
+from app.models import Contact, SMSMessage, Team
+from app.providers.messaging import (
+    ProviderNotConfiguredError,
+    SendResult,
+    get_sms_provider,
+    is_valid_twilio_signature,
 )
+from app.schemas.crm import SMSAssignContactRequest, SMSCreateTaskRequest, SMSMessageSend, TaskCreate
 from app.services.audit import log_audit
+from app.services.consent import record_consent
+from app.services.deal_activity import record_deal_activity
 from app.services.notifications import create_notification
+from app.services.phone import try_normalize_phone
 from app.services.tasks import create_task
 
-TWILIO_API_BASE = "https://api.twilio.com/2010-04-01"
-STOP_WORDS = {"stop", "unsubscribe", "cancel", "end", "quit", "stopall"}
+logger = logging.getLogger("acufy.sms")
+
+# Carriers define these as whole-message keywords, so "please stop by" is not an opt-out.
+OPT_OUT_KEYWORDS = frozenset({"stop", "stopall", "unsubscribe", "cancel", "end", "quit", "optout", "revoke"})
+OPT_IN_KEYWORDS = frozenset({"start", "unstop"})
 
 
-@dataclass(slots=True)
-class TwilioSendResult:
-    success: bool
-    provider_sid: str | None = None
-    error_detail: str | None = None
+# --- Sending ------------------------------------------------------------------
 
 
-def _detail_options():
-    return (selectinload(SMSMessage.contact),)
+def build_outbound_sms(contact: Contact, *, body: str) -> SMSMessage:
+    """Create the record for a text to a contact."""
+    from_number = try_normalize_phone(get_settings().twilio_phone_number) or "+15005550006"
+    to_number = contact.phone or ""
+    return SMSMessage(
+        team_id=contact.team_id,
+        contact_id=contact.id,
+        direction="outbound",
+        thread_id=build_thread_id(contact.team_id, to_number),
+        from_number=from_number,
+        to_number=to_number,
+        body=body,
+        status="Queued",
+        is_read=True,
+    )
 
 
-def normalize_phone(value: str | None) -> str:
-    if not value:
-        return ""
-    raw = value.strip()
-    digits = "".join(ch for ch in raw if ch.isdigit())
-    if not digits:
-        return raw
-    if raw.startswith("+"):
-        return f"+{digits}"
-    if len(digits) == 10:
-        return f"+1{digits}"
-    return f"+{digits}"
+async def transmit_sms(message: SMSMessage) -> SendResult:
+    """Hand a message to the provider and store the outcome on the record."""
+    try:
+        result = await get_sms_provider().send_sms(to=message.to_number, body=message.body)
+    except ProviderNotConfiguredError as exc:
+        result = SendResult(False, "sms", detail=str(exc))
+    except Exception:
+        logger.exception("SMS delivery crashed")
+        result = SendResult(False, "sms", detail="The text could not be sent because of an internal error.")
+    message.status = "Sent" if result.success else "Failed"
+    message.provider_sid = result.message_id
+    message.error_detail = None if result.success else result.detail
+    message.sent_at = datetime.now(UTC) if result.success else None
+    return result
 
 
-def build_thread_id(*, team_id: UUID, local_number: str, remote_number: str) -> str:
-    return f"{team_id}:{normalize_phone(remote_number)}:{normalize_phone(local_number)}"
-
-
-def peer_number(message: SMSMessage) -> str:
-    return message.to_number if message.direction == "outbound" else message.from_number
-
-
-async def list_sms_history(
-    db: AsyncSession,
-    *,
-    team_id: UUID,
-    direction: str | None = None,
-    limit: int = 100,
-) -> list[SMSMessage]:
-    query = select(SMSMessage).options(*_detail_options()).where(SMSMessage.team_id == team_id)
-    if direction:
-        query = query.where(SMSMessage.direction == direction)
-    result = await db.execute(query.order_by(desc(SMSMessage.created_at)).limit(limit))
-    return list(result.scalars().all())
-
-
-async def queue_outbound_sms(
+async def send_sms(
     db: AsyncSession,
     payload: SMSMessageSend,
     *,
     team_id: UUID,
     actor_id: str | None = None,
 ) -> SMSMessage:
-    settings = get_settings()
-    from_number = normalize_phone(settings.twilio_phone_number)
-    to_number = normalize_phone(payload.to_number)
-    redirect_to_number = normalize_phone(settings.twilio_default_to)
-    sms_redirect_active = bool(redirect_to_number and redirect_to_number != to_number)
-    if not from_number:
+    """Send a text that a person wrote. It must pass the same compliance rules as AI drafts."""
+    query = select(Contact).where(Contact.team_id == team_id, Contact.phone == payload.to_number)
+    if payload.contact_id is not None:
+        query = query.where(Contact.id == payload.contact_id)
+    contact = await db.scalar(query.order_by(Contact.created_at).limit(1))
+    if contact is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Twilio configuration incomplete. Missing: TWILIO_PHONE_NUMBER.",
+            detail="No contact has this number. Add it to a contact who agreed to receive texts first.",
         )
-    missing_config = get_missing_twilio_config()
-    if missing_config:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Twilio configuration incomplete. Missing: {', '.join(missing_config)}.",
-        )
-    if not to_number:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Destination number is required.")
 
-    contact = await _resolve_outbound_contact(db, team_id=team_id, contact_id=payload.contact_id, to_number=to_number)
-    if contact is not None and not contact.consent_sms and not sms_redirect_active:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This contact has opted out of SMS outreach.")
-
-    message = SMSMessage(
-        team_id=team_id,
-        contact_id=contact.id if contact else None,
-        direction="outbound",
-        thread_id=build_thread_id(team_id=team_id, local_number=from_number, remote_number=to_number),
-        from_number=from_number,
-        to_number=to_number,
-        body=payload.body.strip(),
-        status="Queued",
-        is_read=True,
+    team = await db.get_one(Team, team_id)
+    compliance = check_message(
+        contact=contact, team=team, subject="", body=payload.body, channel="sms", stage="send"
     )
+    # A short reply such as "Yes, 3pm" is fine when a person wrote it.
+    blocking = [item for item in compliance.findings if item.severity == "block" and item.rule != "content"]
+    record_check(db, compliance, team_id=team_id, contact_id=contact.id, channel="sms", stage="send")
+    if blocking:
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=" ".join(item.message for item in blocking)
+        )
+
+    message = build_outbound_sms(contact, body=payload.body)
     db.add(message)
-    await db.flush()
-    await log_audit(
-        db,
-        action="sms.queued",
-        entity_type="sms_message",
-        entity_id=str(message.id),
-        actor_type="user",
-        actor_id=actor_id,
-        team_id=team_id,
-        metadata={"to_number": to_number, "contact_id": str(contact.id) if contact else None},
-    )
     await db.commit()
-    await db.refresh(message)
-    message = await execute_sms_send_by_id(db, sms_id=message.id, team_id=team_id, actor_id=actor_id)
-    await emit_event("sms.updated", {"sms_id": str(message.id), "team_id": str(team_id)})
-    return message
 
-
-async def execute_sms_send_by_id(
-    db: AsyncSession,
-    *,
-    sms_id: UUID,
-    team_id: UUID,
-    actor_id: str | None = None,
-) -> SMSMessage:
-    message = await _get_sms_or_404(db, sms_id, team_id=team_id)
-    result = await _send_via_twilio(to_number=message.to_number, body=message.body, from_number=message.from_number)
-    message.provider_sid = result.provider_sid
-    message.error_detail = result.error_detail
-    message.sent_at = datetime.now(UTC) if result.success else None
-    message.status = "Sent" if result.success else "Failed"
+    result = await transmit_sms(message)
     await log_audit(
         db,
         action="sms.sent" if result.success else "sms.failed",
         entity_type="sms_message",
         entity_id=str(message.id),
-        actor_type="system",
+        actor_type="user",
         actor_id=actor_id,
         team_id=team_id,
-        metadata={"provider_sid": result.provider_sid, "error_detail": result.error_detail},
+        metadata={"contact_id": str(contact.id), "detail": result.detail},
     )
+    if result.success:
+        await record_deal_activity(db, team_id=team_id, contact_id=contact.id)
     await db.commit()
-    await db.refresh(message)
     await emit_event("sms.updated", {"sms_id": str(message.id), "team_id": str(team_id)})
+    return await get_sms_or_404(db, message.id, team_id=team_id)
+
+
+# --- Inbox --------------------------------------------------------------------
+
+
+def build_thread_id(team_id: UUID, remote_number: str) -> str:
+    """All messages between a team and one number belong to one thread."""
+    return f"{team_id}:{remote_number}"
+
+
+async def list_sms(
+    db: AsyncSession,
+    *,
+    team_id: UUID,
+    direction: str | None = None,
+    limit: int = 100,
+) -> list[SMSMessage]:
+    """Return recent messages, newest first."""
+    query = select(SMSMessage).options(selectinload(SMSMessage.contact)).where(SMSMessage.team_id == team_id)
+    if direction:
+        query = query.where(SMSMessage.direction == direction)
+    result = await db.execute(query.order_by(SMSMessage.created_at.desc()).limit(limit))
+    return list(result.scalars())
+
+
+async def get_sms_or_404(db: AsyncSession, sms_id: UUID, *, team_id: UUID) -> SMSMessage:
+    message = await db.scalar(
+        select(SMSMessage)
+        .options(selectinload(SMSMessage.contact))
+        .where(SMSMessage.id == sms_id, SMSMessage.team_id == team_id)
+        .execution_options(populate_existing=True)
+    )
+    if message is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Text message not found.")
     return message
 
 
 async def mark_sms_read(db: AsyncSession, sms_id: UUID, *, team_id: UUID) -> SMSMessage:
-    message = await _get_sms_or_404(db, sms_id, team_id=team_id)
-    message.is_read = True
-    message.read_at = datetime.now(UTC)
-    await db.commit()
-    await db.refresh(message)
-    await emit_event("sms.updated", {"sms_id": str(message.id), "team_id": str(team_id)})
+    """Mark a message as read."""
+    message = await get_sms_or_404(db, sms_id, team_id=team_id)
+    if not message.is_read:
+        message.is_read = True
+        message.read_at = datetime.now(UTC)
+        await db.commit()
+        await emit_event("sms.updated", {"sms_id": str(message.id), "team_id": str(team_id)})
     return message
 
 
@@ -186,7 +180,8 @@ async def assign_sms_contact(
     team_id: UUID,
     actor_id: str | None = None,
 ) -> SMSMessage:
-    message = await _get_sms_or_404(db, sms_id, team_id=team_id)
+    """Link a message from an unknown number to a contact."""
+    message = await get_sms_or_404(db, sms_id, team_id=team_id)
     contact = await db.get(Contact, payload.contact_id)
     if contact is None or contact.team_id != team_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found.")
@@ -202,9 +197,8 @@ async def assign_sms_contact(
         metadata={"contact_id": str(contact.id)},
     )
     await db.commit()
-    await db.refresh(message)
     await emit_event("sms.updated", {"sms_id": str(message.id), "team_id": str(team_id)})
-    return message
+    return await get_sms_or_404(db, sms_id, team_id=team_id)
 
 
 async def create_task_from_sms(
@@ -215,292 +209,144 @@ async def create_task_from_sms(
     team_id: UUID,
     actor_id: str | None = None,
 ) -> dict[str, str]:
-    message = await _get_sms_or_404(db, sms_id, team_id=team_id)
-    title = (payload.title or "").strip() or f"Follow up on SMS from {peer_number(message)}"
+    """Turn a message into a follow-up task."""
+    message = await get_sms_or_404(db, sms_id, team_id=team_id)
+    remote_number = message.from_number if message.direction == "inbound" else message.to_number
+    who = message.contact.full_name if message.contact else remote_number
     task = await create_task(
         db,
         TaskCreate(
-            title=title,
-            description=message.body,
-            due_at=None,
-            priority="med",
-            status="open",
+            title=(payload.title or "").strip() or f"Reply to {who}",
+            description=message.body[:2000],
             contact_id=message.contact_id,
-            deal_id=None,
-            account_id=None,
-            assigned_user_id=None,
         ),
         team_id=team_id,
         actor_id=actor_id,
     )
-    await log_audit(
-        db,
-        action="sms.task_created",
-        entity_type="sms_message",
-        entity_id=str(message.id),
-        actor_type="user",
-        actor_id=actor_id,
-        team_id=team_id,
-        metadata={"task_id": str(task.id)},
-    )
-    await db.commit()
     return {"status": "created", "task_id": str(task.id)}
 
 
-async def handle_twilio_webhook(request: Request, db: AsyncSession) -> Response:
+# --- Inbound webhook ----------------------------------------------------------
+
+
+async def receive_twilio_message(request: Request) -> None:
+    """Verify and store an inbound text. Raises 403 unless Twilio signed the request."""
+    settings = get_settings()
     form = await request.form()
-    from_number = normalize_phone(str(form.get("From", "")))
-    to_number = normalize_phone(str(form.get("To", "")))
-    body = str(form.get("Body", "")).strip()
-    provider_sid = str(form.get("MessageSid", "")).strip() or None
-    if not from_number or not to_number:
-        return Response(content="<Response></Response>", media_type="application/xml")
+    params = [(key, value) for key, value in form.multi_items() if isinstance(value, str)]
+    token = settings.twilio_auth_token.get_secret_value() if settings.twilio_auth_token else ""
+    # Use the configured URL: behind a proxy, the URL we see differs from the one Twilio signed.
+    url = settings.twilio_inbound_webhook_url or f"{settings.public_api_url.rstrip('/')}/api/v1/twilio/webhook"
+    if not token or not is_valid_twilio_signature(
+        auth_token=token, url=url, params=params, signature=request.headers.get("X-Twilio-Signature", "")
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid signature.")
 
-    team = await _resolve_inbound_team(db, from_number=from_number, to_number=to_number)
-    if team is None:
-        return Response(content="<Response></Response>", media_type="application/xml")
-
-    contact = await _find_contact_by_phone(db, team_id=team.id, phone_number=from_number)
-    message = SMSMessage(
-        team_id=team.id,
-        contact_id=contact.id if contact else None,
-        direction="inbound",
-        thread_id=build_thread_id(team_id=team.id, local_number=to_number, remote_number=from_number),
+    fields = dict(params)
+    from_number = try_normalize_phone(fields.get("From"))
+    to_number = try_normalize_phone(fields.get("To"))
+    if from_number is None or to_number is None:
+        return
+    await _store_inbound(
         from_number=from_number,
         to_number=to_number,
-        body=body or "(empty SMS)",
-        status="Received",
-        provider_sid=provider_sid,
-        received_at=datetime.now(UTC),
-        is_read=False,
+        body=fields.get("Body", "").strip(),
+        provider_sid=fields.get("MessageSid") or None,
     )
-    db.add(message)
-    await db.flush()
-    message.agent_suggestion = await _apply_inbound_automation(db, message=message, contact=contact, team_id=team.id)
-    await log_audit(
-        db,
-        action="sms.inbound.received",
-        entity_type="sms_message",
-        entity_id=str(message.id),
-        actor_type="system",
-        team_id=team.id,
-        metadata={
-            "from_number": from_number,
-            "to_number": to_number,
-            "contact_id": str(contact.id) if contact else None,
-            "agent_suggestion": message.agent_suggestion,
-        },
-    )
-    await create_notification(
-        db,
-        team_id=team.id,
-        type="sms.inbound",
-        title="New SMS Reply",
-        message=f"{from_number}: {(body or '(empty SMS)')[:120]}",
-        entity_type="sms_message",
-        entity_id=str(message.id),
-    )
-    await db.commit()
-    await emit_event("sms.received", {"sms_id": str(message.id), "team_id": str(team.id)})
-    return Response(content="<Response></Response>", media_type="application/xml")
 
 
-async def configure_twilio_webhook() -> dict[str, str]:
-    settings = get_settings()
-    account_sid = settings.twilio_account_sid.get_secret_value() if settings.twilio_account_sid else ""
-    auth_token = settings.twilio_auth_token.get_secret_value() if settings.twilio_auth_token else ""
-    phone_number = normalize_phone(settings.twilio_phone_number)
-    if not account_sid or not auth_token or not phone_number:
-        return {"status": "skipped", "reason": "missing_twilio_credentials"}
+async def _store_inbound(*, from_number: str, to_number: str, body: str, provider_sid: str | None) -> None:
+    keyword = body.lower().strip(" .!")
+    if keyword in OPT_OUT_KEYWORDS or keyword in OPT_IN_KEYWORDS:
+        await _apply_consent_keyword(from_number, granted=keyword in OPT_IN_KEYWORDS)
 
-    async with httpx.AsyncClient(timeout=15.0, auth=(account_sid, auth_token)) as client:
-        lookup = await client.get(
-            f"{TWILIO_API_BASE}/Accounts/{account_sid}/IncomingPhoneNumbers.json",
-            params={"PhoneNumber": phone_number},
+    team_id = await _find_inbound_team(from_number)
+    if team_id is None:
+        logger.warning("Ignored an inbound text: the sender does not match exactly one team")
+        return
+
+    async with tenant_session(team_id) as db:
+        if provider_sid and await db.scalar(select(SMSMessage.id).where(SMSMessage.provider_sid == provider_sid)):
+            return  # Twilio retried a message that is already stored.
+        contact = await db.scalar(
+            select(Contact)
+            .where(Contact.team_id == team_id, Contact.phone == from_number)
+            .order_by(Contact.created_at)
+            .limit(1)
         )
-        lookup.raise_for_status()
-        incoming_numbers = lookup.json().get("incoming_phone_numbers") or []
-        if not incoming_numbers:
-            return {"status": "error", "reason": "phone_number_not_found"}
-        phone_sid = incoming_numbers[0]["sid"]
-        update = await client.post(
-            f"{TWILIO_API_BASE}/Accounts/{account_sid}/IncomingPhoneNumbers/{phone_sid}.json",
-            data={"SmsUrl": settings.twilio_inbound_webhook_url, "SmsMethod": "POST"},
+        message = SMSMessage(
+            team_id=team_id,
+            contact_id=contact.id if contact else None,
+            direction="inbound",
+            thread_id=build_thread_id(team_id, from_number),
+            from_number=from_number,
+            to_number=to_number,
+            body=body or "(empty message)",
+            status="Received",
+            provider_sid=provider_sid,
+            received_at=datetime.now(UTC),
+            is_read=False,
+            agent_suggestion=suggest_reply_action(body),
         )
-        update.raise_for_status()
-        return {"status": "configured", "phone_sid": phone_sid, "webhook_url": settings.twilio_inbound_webhook_url}
-
-
-async def _send_via_twilio(*, to_number: str, body: str, from_number: str) -> TwilioSendResult:
-    settings = get_settings()
-    account_sid = _secret_value(settings.twilio_account_sid)
-    auth_token = _secret_value(settings.twilio_auth_token)
-    redirect_to_number = normalize_phone(settings.twilio_default_to)
-    provider_to_number = redirect_to_number or normalize_phone(to_number)
-    missing_config = get_missing_twilio_config()
-    if missing_config:
-        return TwilioSendResult(
-            success=False,
-            error_detail=f"Twilio configuration incomplete. Missing: {', '.join(missing_config)}.",
-        )
-    async with httpx.AsyncClient(timeout=20.0, auth=(account_sid, auth_token)) as client:
-        response = await client.post(
-            f"{TWILIO_API_BASE}/Accounts/{account_sid}/Messages.json",
-            data={"To": provider_to_number, "From": normalize_phone(from_number), "Body": body},
-        )
-    if response.is_success:
-        data = response.json()
-        return TwilioSendResult(success=True, provider_sid=data.get("sid"))
-    detail = response.text
-    try:
-        detail = response.json().get("message") or detail
-    except Exception:
-        pass
-    return TwilioSendResult(success=False, error_detail=detail[:500])
-
-
-def get_missing_twilio_config() -> list[str]:
-    settings = get_settings()
-    missing: list[str] = []
-    if not normalize_phone(settings.twilio_phone_number):
-        missing.append("TWILIO_PHONE_NUMBER")
-    if not _secret_value(settings.twilio_account_sid):
-        missing.append("TWILIO_ACCOUNT_SID")
-    if not _secret_value(settings.twilio_auth_token):
-        missing.append("TWILIO_AUTH_TOKEN")
-    return missing
-
-
-def _secret_value(secret: object | None) -> str:
-    if secret is None:
-        return ""
-    getter = getattr(secret, "get_secret_value", None)
-    if callable(getter):
-        return str(getter() or "").strip()
-    return str(secret or "").strip()
-
-
-async def _resolve_outbound_contact(
-    db: AsyncSession,
-    *,
-    team_id: UUID,
-    contact_id: UUID | None,
-    to_number: str,
-) -> Contact | None:
-    if contact_id is not None:
-        contact = await db.get(Contact, contact_id)
-        if contact is None or contact.team_id != team_id:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found.")
-        return contact
-    return await _find_contact_by_phone(db, team_id=team_id, phone_number=to_number)
-
-
-async def _find_contact_by_phone(db: AsyncSession, *, team_id: UUID, phone_number: str) -> Contact | None:
-    result = await db.execute(select(Contact).where(Contact.team_id == team_id))
-    target = normalize_phone(phone_number)
-    for contact in result.scalars().all():
-        if normalize_phone(contact.phone) == target:
-            return contact
-    return None
-
-
-async def _resolve_inbound_team(db: AsyncSession, *, from_number: str, to_number: str) -> Team | None:
-    result = await db.execute(select(Contact).where(Contact.phone.is_not(None)))
-    for contact in result.scalars().all():
-        if normalize_phone(contact.phone) == from_number:
-            return await db.get(Team, contact.team_id)
-
-    result = await db.execute(
-        select(SMSMessage)
-        .where(
-            or_(
-                (SMSMessage.from_number == from_number) & (SMSMessage.to_number == to_number),
-                (SMSMessage.from_number == to_number) & (SMSMessage.to_number == from_number),
-            )
-        )
-        .order_by(desc(SMSMessage.created_at))
-        .limit(1)
-    )
-    prior = result.scalar_one_or_none()
-    if prior is not None:
-        return await db.get(Team, prior.team_id)
-
-    result = await db.execute(select(Team).order_by(Team.created_at).limit(1))
-    return result.scalar_one_or_none()
-
-
-async def _get_sms_or_404(db: AsyncSession, sms_id: UUID, *, team_id: UUID) -> SMSMessage:
-    result = await db.execute(
-        select(SMSMessage).options(*_detail_options()).where(SMSMessage.id == sms_id, SMSMessage.team_id == team_id)
-    )
-    message = result.scalar_one_or_none()
-    if message is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SMS message not found.")
-    return message
-
-
-async def _apply_inbound_automation(
-    db: AsyncSession,
-    *,
-    message: SMSMessage,
-    contact: Contact | None,
-    team_id: UUID,
-) -> str:
-    body_lower = message.body.lower()
-    if any(word in body_lower for word in STOP_WORDS):
-        if contact is not None:
-            contact.consent_sms = False
+        db.add(message)
+        await db.flush()
         await log_audit(
             db,
-            action="agent.compliance.sms_opt_out",
+            action="sms.received",
             entity_type="sms_message",
             entity_id=str(message.id),
-            actor_type="ai",
+            actor_type="contact",
             team_id=team_id,
             metadata={"contact_id": str(contact.id) if contact else None},
         )
-        return "ComplianceAgent marked this contact as opted out from future SMS outreach."
-
-    if "interest" in body_lower or "interested" in body_lower:
+        await create_notification(
+            db,
+            team_id=team_id,
+            type="sms.inbound",
+            title="New text message",
+            message=f"{contact.full_name if contact else from_number}: {message.body[:120]}",
+            entity_type="sms_message",
+            entity_id=str(message.id),
+        )
         if contact is not None:
-            await run_lead_qualifier(db, contact.id, team_id)
-            return f"LeadQualifierAgent rescored {contact.first_name} {contact.last_name} after inbound interest."
-        return "LeadQualifierAgent will run after this SMS is assigned to a contact."
-
-    if any(keyword in body_lower for keyword in ("meeting", "schedule", "call", "demo")):
-        if contact is not None:
-            result = await suggest_slots(
-                db,
-                team_id=team_id,
-                contact_id=contact.id,
-                duration_minutes=30,
-                timezone_name=contact.preferred_timezone or "UTC",
-            )
-            return str(result.get("message") or "SchedulerAgent found mutual slots.")
-        return "SchedulerAgent can suggest slots after this SMS is assigned to a contact."
-
-    if any(keyword in body_lower for keyword in ("price", "pricing", "quote", "cost", "proposal")):
-        if contact is not None:
-            deal = await _find_latest_open_deal_for_contact(db, team_id=team_id, contact_id=contact.id)
-            if deal is not None:
-                draft = await run_proposal_agent(
-                    db,
-                    deal_id=deal.id,
-                    team_id=team_id,
-                    actor_id="ai",
-                    trigger="sms.inbound",
-                    force=True,
-                )
-                if draft is not None:
-                    return f"ProposalAgent prepared pricing content for deal {deal.name}."
-            return "ProposalAgent needs an active deal before pricing can be generated."
-        return "ProposalAgent can assist after this SMS is assigned to a contact with an active deal."
-
-    return "No automation triggered. Review and reply from the Messages inbox."
+            await record_deal_activity(db, team_id=team_id, contact_id=contact.id)
+        await db.commit()
+        await emit_event("sms.received", {"sms_id": str(message.id), "team_id": str(team_id)})
 
 
-async def _find_latest_open_deal_for_contact(db: AsyncSession, *, team_id: UUID, contact_id: UUID) -> Deal | None:
-    result = await db.execute(
-        select(Deal).where(Deal.team_id == team_id, Deal.contact_id == contact_id).order_by(desc(Deal.updated_at))
-    )
-    return result.scalars().first()
+async def _apply_consent_keyword(phone: str, *, granted: bool) -> None:
+    """STOP and START apply to the sending number, so they cover every contact with this phone."""
+    async with AsyncSessionLocal() as db:
+        contacts = await db.scalars(select(Contact).where(Contact.phone == phone, Contact.consent_sms.is_not(granted)))
+        for contact in contacts:
+            await record_consent(db, contact, channel="sms", granted=granted, source="sms_keyword")
+        await db.commit()
+
+
+async def _find_inbound_team(from_number: str) -> UUID | None:
+    """Find the team that last texted this number, or the only team that knows it."""
+    async with AsyncSessionLocal() as db:
+        recent = await db.scalar(
+            select(SMSMessage.team_id)
+            .where(SMSMessage.direction == "outbound", SMSMessage.to_number == from_number)
+            .order_by(SMSMessage.created_at.desc())
+            .limit(1)
+        )
+        if recent is not None:
+            return recent
+        teams = list(await db.scalars(select(Contact.team_id).where(Contact.phone == from_number).distinct().limit(2)))
+        return teams[0] if len(teams) == 1 else None
+
+
+def suggest_reply_action(body: str) -> str:
+    """Suggest what to do with an inbound text. Suggestions never act on their own."""
+    text = body.lower()
+    if text.strip(" .!") in OPT_OUT_KEYWORDS:
+        return "Opted out of texts. No further texts can be sent."
+    if any(word in text for word in ("price", "pricing", "quote", "cost", "proposal")):
+        return "Asking about pricing. Check the deal's line items, then generate a proposal."
+    if any(word in text for word in ("meeting", "meet", "schedule", "call", "demo")):
+        return "Wants to talk. Use the meeting scheduler to find a time."
+    if "interest" in text:
+        return "Showing interest. Reply soon and suggest a next step."
+    return "Review and reply."

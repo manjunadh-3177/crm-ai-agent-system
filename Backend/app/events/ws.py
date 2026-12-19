@@ -3,27 +3,32 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections import defaultdict
-from collections.abc import Awaitable
 from typing import Any
 from uuid import UUID
 
 from fastapi import WebSocket
 
-from app.events.redis import EVENT_CHANNEL, EVENT_SOURCE_ID, get_redis_client
+from app.events.redis import EVENT_CHANNEL, EVENT_SOURCE_ID, create_redis_client
 
 logger = logging.getLogger("acufy.events.ws")
 
 WS_EVENT_NAMES = {
     "approval.created",
     "approval.updated",
-    "agent_run.created",
     "agent_run.completed",
     "deal.stage_changed",
     "sms.received",
     "sms.updated",
+    "meeting.created",
+    "meeting.updated",
+    "meeting.completed",
+    "meeting.cancelled",
+    "meeting.deleted",
+    "team.members_changed",
 }
 
 
@@ -37,25 +42,31 @@ class ConnectionManager:
         await websocket.accept()
         self._connections[str(team_id)].add(websocket)
 
-    def disconnect(self, team_id: UUID, websocket: WebSocket) -> None:
-        self._disconnect_by_key(str(team_id), websocket)
-
-    def _disconnect_by_key(self, team_key: str, websocket: WebSocket) -> None:
-        self._connections[team_key].discard(websocket)
-        if not self._connections[team_key]:
-            self._connections.pop(team_key, None)
+    def disconnect(self, team_id: UUID | str, websocket: WebSocket) -> None:
+        sockets = self._connections.get(str(team_id))
+        if sockets is None:
+            return
+        sockets.discard(websocket)
+        if not sockets:
+            self._connections.pop(str(team_id), None)
 
     async def broadcast(self, team_id: UUID | str, message: dict[str, Any]) -> None:
         team_key = str(team_id)
         stale: list[WebSocket] = []
-        for websocket in self._connections.get(team_key, set()):
+        for websocket in tuple(self._connections.get(team_key, ())):
             try:
                 await websocket.send_json(message)
             except Exception:
                 stale.append(websocket)
 
         for websocket in stale:
-            self._disconnect_by_key(team_key, websocket)
+            self.disconnect(team_key, websocket)
+
+    async def close_team(self, team_id: UUID | str) -> None:
+        """Close a team's connections. Browsers reconnect, which checks access again."""
+        for websocket in tuple(self._connections.pop(str(team_id), ())):
+            with contextlib.suppress(Exception):
+                await websocket.close(code=1012)
 
 
 manager = ConnectionManager()
@@ -69,6 +80,9 @@ async def broadcast_ws_event(name: str, payload: dict[str, Any]) -> None:
 
     team_id = payload.get("team_id")
     if not team_id:
+        return
+    if name == "team.members_changed":
+        await manager.close_team(str(team_id))
         return
 
     await manager.broadcast(
@@ -93,19 +107,16 @@ async def stop_redis_ws_bridge() -> None:
     global _redis_listener_task
     if _redis_listener_task is not None:
         _redis_listener_task.cancel()
-        try:
+        with contextlib.suppress(asyncio.CancelledError):
             await _redis_listener_task
-        except asyncio.CancelledError:
-            pass
         _redis_listener_task = None
 
 
 async def _redis_ws_bridge_loop() -> None:
     while True:
-        client = await get_redis_client()
+        client = create_redis_client()
         if client is None:
-            await asyncio.sleep(5)
-            continue
+            return
 
         try:
             pubsub = client.pubsub()
@@ -130,12 +141,8 @@ async def _redis_ws_bridge_loop() -> None:
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("WebSocket bridge lost Redis subscription; retrying in 5 seconds.")
+            logger.warning("WebSocket bridge lost its Redis subscription; retrying in 5 seconds.", exc_info=True)
             await asyncio.sleep(5)
         finally:
             await client.aclose()
 
-
-def websocket_handler(name: str, payload: dict[str, Any]) -> Awaitable[None]:
-    """Adapter so the event bus can fan out to WebSocket clients."""
-    return broadcast_ws_event(name, payload)

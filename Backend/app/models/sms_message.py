@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text
@@ -11,6 +12,9 @@ from sqlalchemy.types import Uuid
 
 from app.core.db import Base
 from app.models.mixins import CreatedAtMixin, UUIDPrimaryKeyMixin
+
+if TYPE_CHECKING:
+    from app.models.contact import Contact
 
 
 class SMSMessage(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
@@ -44,5 +48,4 @@ class SMSMessage(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     agent_suggestion: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    team: Mapped[Team] = relationship("Team")
     contact: Mapped[Contact | None] = relationship("Contact")

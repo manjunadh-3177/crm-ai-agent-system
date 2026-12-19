@@ -1,5 +1,8 @@
 """DealContactRole model."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import ForeignKey, String, UniqueConstraint
@@ -8,6 +11,10 @@ from sqlalchemy.types import Uuid
 
 from app.core.db import Base
 from app.models.mixins import TimestampMixin, UUIDPrimaryKeyMixin
+
+if TYPE_CHECKING:
+    from app.models.contact import Contact
+    from app.models.deal import Deal
 
 
 class DealContactRole(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -22,6 +29,7 @@ class DealContactRole(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Uuid,
         ForeignKey("teams.id", ondelete="CASCADE"),
         nullable=False,
+        index=True,
     )
     deal_id: Mapped[UUID] = mapped_column(
         Uuid,
@@ -35,6 +43,5 @@ class DealContactRole(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     role: Mapped[str] = mapped_column(String(50), nullable=False)
 
-    team: Mapped["Team"] = relationship("Team")
-    deal: Mapped["Deal"] = relationship("Deal", back_populates="stakeholders")
-    contact: Mapped["Contact"] = relationship("Contact")
+    deal: Mapped[Deal] = relationship("Deal", back_populates="stakeholders")
+    contact: Mapped[Contact] = relationship("Contact")

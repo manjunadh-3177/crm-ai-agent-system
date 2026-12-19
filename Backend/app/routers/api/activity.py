@@ -1,25 +1,33 @@
-"""Activity feed API routes."""
+"""Activity feed and audit log routes."""
 
-from fastapi import APIRouter, Depends
-from sqlalchemy.ext.asyncio import AsyncSession
+from typing import Annotated
 
-from app.core.auth import AuthContext, get_auth_context
-from app.core.db import get_db
+from fastapi import APIRouter, Query
+
+from app.models import AuditLog
+from app.routers.deps import Admin, CurrentUser, Db
+from app.schemas.admin import AuditLogRead
 from app.schemas.crm import ActivityFeedItem
 from app.services.activity import get_activity_feed
+from app.services.audit import list_audit_logs
 
-router = APIRouter(prefix="/activity-feed", tags=["activity"])
+router = APIRouter(tags=["activity"])
 
 
-@router.get("", response_model=list[ActivityFeedItem])
-async def get_activity_feed_route(
-    limit: int = 50,
-    db: AsyncSession = Depends(get_db),
-    auth: AuthContext = Depends(get_auth_context),
+@router.get("/activity-feed", response_model=list[ActivityFeedItem])
+async def get_feed(
+    db: Db, auth: CurrentUser, limit: Annotated[int, Query(ge=1, le=200)] = 50
 ) -> list[ActivityFeedItem]:
-    """Return unified activity feed for the authenticated team."""
-    return await get_activity_feed(
-        db,
-        team_id=auth.team_id,
-        limit=limit,
-    )
+    """Return recent actions and notes."""
+    return await get_activity_feed(db, team_id=auth.team_id, limit=limit)
+
+
+@router.get("/audit-logs", response_model=list[AuditLogRead])
+async def get_audit_logs(
+    db: Db,
+    auth: Admin,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[AuditLog]:
+    """Return the audit trail, newest first."""
+    return await list_audit_logs(db, team_id=auth.team_id, limit=limit, offset=offset)

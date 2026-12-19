@@ -1,242 +1,214 @@
-import { useState, type FormEvent } from "react";
+import { useState } from 'react'
+import { EntityForm, FormDialog } from '../components/EntityForm'
+import { ContactLink } from '../components/records'
+import { Async, Badge, Button, Card, Empty, Page, Status } from '../components/ui'
+import { api } from '../lib/api'
+import { formatDateTime, fullName } from '../lib/format'
+import { contactOptions } from '../lib/forms'
+import { invalidate, useAction, useQuery } from '../lib/query'
+import type { Contact, SmsMessage } from '../lib/types'
 
-import type { SMSMessage } from "../lib/api";
-import { sendSms, markSmsRead, assignSmsContact, createSmsTask } from "../lib/api";
-import type { PageProps } from "../types/appState";
-import { findLatestSmsReadyApproval, formatDateTime } from "../lib/formatters";
+interface Thread {
+  id: string
+  number: string
+  contact: Contact | null
+  /** Oldest first. */
+  messages: SmsMessage[]
+  unread: SmsMessage[]
+}
 
-export function MessagesPage(props: PageProps) {
-  const { data, loading, onReloadData } = props;
-  const [activeTab, setActiveTab] = useState<"inbox" | "sent" | "compose">("inbox");
-  const [composeTo, setComposeTo] = useState("");
-  const [composeBody, setComposeBody] = useState("");
-  const [composeContactId, setComposeContactId] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [pageError, setPageError] = useState<string | null>(null);
-  const [pageNotice, setPageNotice] = useState<string | null>(null);
-
-  const inboxMessages = data.smsMessages.filter((message) => message.direction === "inbound");
-  const sentMessages = data.smsMessages.filter((message) => message.direction === "outbound");
-
-  function peerNumberFor(message: SMSMessage) {
-    return message.direction === "outbound" ? message.to_number : message.from_number;
+function toThreads(messages: SmsMessage[]): Thread[] {
+  const threads = new Map<string, SmsMessage[]>()
+  for (const message of messages) {
+    threads.set(message.thread_id, [...(threads.get(message.thread_id) ?? []), message])
   }
+  // The API returns the newest message first, so threads are already in order.
+  return [...threads].map(([id, own]) => ({
+    id,
+    number: own[0].direction === 'inbound' ? own[0].from_number : own[0].to_number,
+    contact: own.find((message) => message.contact)?.contact ?? null,
+    messages: own.toReversed(),
+    unread: own.filter((message) => message.direction === 'inbound' && !message.is_read),
+  }))
+}
 
-  function openReply(message: SMSMessage) {
-    setActiveTab("compose");
-    setComposeTo(peerNumberFor(message));
-    setComposeBody("");
-    setComposeContactId(message.contact_id ?? "");
-  }
-
-  function handleUseLatestDraftEmail() {
-    const latestApproval = findLatestSmsReadyApproval(
-      [...data.approvals, ...data.approvalHistory],
-      data.contacts,
-      composeContactId || undefined,
-    );
-
-    if (!latestApproval) {
-      setPageError("No recent draft email with SMS-ready content was found.");
-      return;
-    }
-
-    const contact = data.contacts.find((item) => item.id === latestApproval.contact_id);
-    if (!contact?.phone) {
-      setPageError("The latest draft contact does not have a phone number.");
-      return;
-    }
-
-    setComposeContactId(contact.id);
-    setComposeTo(contact.phone);
-    setComposeBody(latestApproval.sms_body || "");
-    setPageError(null);
-    setPageNotice(`Loaded latest draft email content for ${latestApproval.contact_name}.`);
-  }
-
-  async function handleSend(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setSubmitting(true);
-    setPageError(null);
-    setPageNotice(null);
-    try {
-      const result = await sendSms({
-        to_number: composeTo.trim(),
-        body: composeBody.trim(),
-        contact_id: composeContactId || undefined,
-      });
-      setComposeBody("");
-      if (result.status === "Failed") {
-        setPageError(result.error_detail || "SMS delivery failed.");
-      } else {
-        setPageNotice(result.status === "Sent" ? "SMS sent successfully." : "SMS queued for delivery.");
-      }
-      setActiveTab("sent");
-      await onReloadData();
-    } catch (err) {
-      setPageError(err instanceof Error ? err.message : "Failed to send SMS.");
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function handleMarkRead(messageId: string) {
-    setPageError(null);
-    try {
-      await markSmsRead(messageId);
-      await onReloadData();
-    } catch (err) {
-      setPageError(err instanceof Error ? err.message : "Failed to mark SMS as read.");
-    }
-  }
-
-  async function handleAssignContact(messageId: string, contactId: string) {
-    if (!contactId) return;
-    setPageError(null);
-    try {
-      await assignSmsContact(messageId, contactId);
-      await onReloadData();
-    } catch (err) {
-      setPageError(err instanceof Error ? err.message : "Failed to assign contact.");
-    }
-  }
-
-  async function handleCreateTask(messageId: string) {
-    setPageError(null);
-    setPageNotice(null);
-    try {
-      await createSmsTask(messageId);
-      setPageNotice("Task created from SMS.");
-      await onReloadData();
-    } catch (err) {
-      setPageError(err instanceof Error ? err.message : "Failed to create task.");
-    }
-  }
+export default function MessagesPage() {
+  const messages = useQuery<SmsMessage[]>('/sms?limit=200')
+  const contacts = useQuery<Contact[]>('/contacts')
+  const [openId, setOpenId] = useState<string | null>(null)
+  const [composing, setComposing] = useState(false)
+  const reachable = contacts.data?.filter((contact) => contact.phone && contact.consent_sms) ?? []
 
   return (
-    <section className="stack">
-      <div className="panel-card">
-        <div className="form-header">
-          <div>
-            <h3>Messages</h3>
-            <p className="subtle-text">Twilio SMS inbox, sent history, and fast reply tools.</p>
-          </div>
-        </div>
-        <div className="message-tabs">
-          {(["inbox", "sent", "compose"] as const).map((tab) => (
-            <button
-              key={tab}
-              className={`message-tab-button ${activeTab === tab ? "active" : ""}`}
-              onClick={() => setActiveTab(tab)}
-              type="button"
-            >
-              {tab === "inbox" ? "Inbox" : tab === "sent" ? "Sent" : "Compose"}
-            </button>
-          ))}
-        </div>
-        {pageError ? <p className="error-text">{pageError}</p> : null}
-        {pageNotice ? <p className="success-text">{pageNotice}</p> : null}
-
-        {activeTab === "compose" ? (
-          <form className="stack" onSubmit={handleSend}>
-            <div className="form-grid">
-              <label>
-                To Number
-                <input value={composeTo} onChange={(event) => setComposeTo(event.target.value)} required />
-              </label>
-              <label>
-                Contact
-                <select value={composeContactId} onChange={(event) => setComposeContactId(event.target.value)}>
-                  <option value="">Auto match by phone</option>
-                  {data.contacts.map((contact) => (
-                    <option key={contact.id} value={contact.id}>
-                      {contact.first_name} {contact.last_name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label style={{ gridColumn: "1 / -1" }}>
-                Message
-                <textarea rows={5} value={composeBody} onChange={(event) => setComposeBody(event.target.value)} required />
-              </label>
-            </div>
-            <div className="form-actions">
-              <button className="text-button" onClick={handleUseLatestDraftEmail} type="button">
-                Use Latest Draft Email
-              </button>
-              <button className="primary-button" disabled={submitting} type="submit">
-                {submitting ? "Sending..." : "Send SMS"}
-              </button>
-            </div>
-          </form>
-        ) : (
-          <div className="message-thread-list">
-            {loading ? (
-              <p className="modal-copy">Loading messages...</p>
-            ) : (activeTab === "inbox" ? inboxMessages : sentMessages).length === 0 ? (
-              <p className="modal-copy">No messages here yet.</p>
-            ) : (
-              (activeTab === "inbox" ? inboxMessages : sentMessages).map((message) => (
-                <article key={message.id} className="message-card">
-                  <div className="message-card-head">
-                    <div>
-                      <strong>{peerNumberFor(message)}</strong>
-                      <p className="subtle-text">
-                        {formatDateTime(message.received_at ?? message.sent_at ?? message.created_at)} · {message.thread_id}
-                      </p>
-                    </div>
-                    <span className={`status-pill ${message.status === "Sent" ? "won" : message.status === "Failed" ? "lost" : "pending"}`}>
-                      {message.status}
-                    </span>
-                  </div>
-                  <p className="message-body-preview">{message.body}</p>
-                  {message.error_detail ? (
-                    <div className="message-suggestion">
-                      <strong>Failure Reason</strong>
-                      <span>{message.error_detail}</span>
-                    </div>
-                  ) : null}
-                  {message.agent_suggestion ? (
-                    <div className="message-suggestion">
-                      <strong>Agent Suggestion</strong>
-                      <span>{message.agent_suggestion}</span>
-                    </div>
-                  ) : null}
-                  <div className="message-meta-row">
-                    <span>{message.contact ? `${message.contact.first_name} ${message.contact.last_name}` : "Unassigned contact"}</span>
-                    {message.provider_sid ? <span>Provider SID: {message.provider_sid}</span> : null}
-                    {!message.is_read && activeTab === "inbox" ? <span className="history-pill pending">Unread</span> : null}
-                  </div>
-                  <div className="message-actions-row">
-                    <button className="text-button" onClick={() => openReply(message)} type="button">
-                      Reply
-                    </button>
-                    <select
-                      value={message.contact_id ?? ""}
-                      onChange={(event) => void handleAssignContact(message.id, event.target.value)}
-                    >
-                      <option value="">{message.contact_id ? "Assigned" : "Assign contact"}</option>
-                      {data.contacts.map((contact) => (
-                        <option key={contact.id} value={contact.id}>
-                          {contact.first_name} {contact.last_name}
-                        </option>
-                      ))}
-                    </select>
-                    <button className="text-button" onClick={() => void handleCreateTask(message.id)} type="button">
-                      Create task
-                    </button>
-                    {activeTab === "inbox" ? (
-                      <button className="text-button" onClick={() => void handleMarkRead(message.id)} type="button">
-                        Mark read
+    <Page
+      actions={
+        <Button disabled={!contacts.data} onClick={() => setComposing(true)} variant="primary">
+          New message
+        </Button>
+      }
+      subtitle="Text messages with contacts who agreed to receive them."
+      title="Messages"
+    >
+      <Async query={messages}>
+        {(items) => {
+          const threads = toThreads(items)
+          const open = threads.find((thread) => thread.id === openId) ?? threads[0]
+          if (!open) {
+            return (
+              <Card>
+                <Empty>No messages yet.</Empty>
+              </Card>
+            )
+          }
+          return (
+            <div className="split">
+              <Card>
+                <ul className="list threads">
+                  {threads.map((thread) => (
+                    <li key={thread.id}>
+                      <button
+                        aria-current={thread.id === open.id}
+                        className="thread"
+                        onClick={() => setOpenId(thread.id)}
+                        type="button"
+                      >
+                        <span className="row">
+                          <strong>{thread.contact ? fullName(thread.contact) : thread.number}</strong>
+                          {thread.unread.length > 0 && <Badge tone="accent">{thread.unread.length} new</Badge>}
+                        </span>
+                        <small>{thread.messages.at(-1)?.body}</small>
                       </button>
-                    ) : null}
-                  </div>
-                </article>
-              ))
-            )}
+                    </li>
+                  ))}
+                </ul>
+              </Card>
+              <ThreadView contacts={contacts.data ?? []} key={open.id} thread={open} />
+            </div>
+          )
+        }}
+      </Async>
+      {composing && (
+        <FormDialog
+          done="Message sent."
+          fields={[
+            {
+              name: 'contact_id',
+              label: 'Contact',
+              type: 'select',
+              required: true,
+              options: contactOptions(reachable),
+              hint: 'Only contacts with a phone number and SMS consent are listed.',
+              wide: true,
+            },
+            { name: 'body', label: 'Message', type: 'textarea', required: true, maxLength: 1600 },
+          ]}
+          mode="create"
+          onClose={() => setComposing(false)}
+          onSubmit={async (values) => {
+            const contact = reachable.find((item) => item.id === values.contact_id)
+            await sendSms({ ...values, to_number: contact?.phone })
+            setOpenId(null)
+          }}
+          submitLabel="Send"
+          title="New message"
+        />
+      )}
+    </Page>
+  )
+}
+
+/** The message is stored even when the provider refuses it, so a failure must be read from the result. */
+async function sendSms(body: object): Promise<void> {
+  const message = await api.post<SmsMessage>('/sms', body)
+  if (message.status === 'failed') {
+    invalidate()
+    throw new Error(message.error_detail ?? 'The message could not be sent.')
+  }
+}
+
+function ThreadView({ thread, contacts }: { thread: Thread; contacts: Contact[] }) {
+  const { busy, run } = useAction()
+  const latest = thread.messages.findLast((message) => message.direction === 'inbound')
+
+  return (
+    <Card
+      actions={
+        <>
+          {thread.unread.length > 0 && (
+            <Button
+              disabled={busy}
+              onClick={() =>
+                void run(() => Promise.all(thread.unread.map((message) => api.post(`/sms/${message.id}/read`))))
+              }
+              small
+            >
+              Mark as read
+            </Button>
+          )}
+          {latest && (
+            <Button
+              disabled={busy}
+              onClick={() => void run(() => api.post(`/sms/${latest.id}/task`, {}), 'Task created.')}
+              small
+            >
+              Create task
+            </Button>
+          )}
+        </>
+      }
+      title={thread.contact ? fullName(thread.contact) : thread.number}
+    >
+      <p>
+        {thread.number} <ContactLink contact={thread.contact} />
+      </p>
+      <div className="chat">
+        {thread.messages.map((message) => (
+          <div className={`bubble ${message.direction}`} key={message.id}>
+            <p className="prose">{message.body}</p>
+            <small>
+              {formatDateTime(message.created_at)} {message.direction === 'outbound' && <Status value={message.status} />}
+            </small>
+            {message.error_detail && <small className="block">{message.error_detail}</small>}
           </div>
-        )}
+        ))}
       </div>
-    </section>
-  );
+      {latest?.agent_suggestion && (
+        <div className="notice">
+          <span>
+            <strong>Suggestion:</strong> {latest.agent_suggestion}
+          </span>
+        </div>
+      )}
+      {!thread.contact && latest ? (
+        <EntityForm
+          done="Contact linked."
+          fields={[
+            {
+              name: 'contact_id',
+              label: 'Who is this?',
+              type: 'select',
+              required: true,
+              options: contactOptions(contacts),
+              wide: true,
+            },
+          ]}
+          mode="create"
+          onSubmit={(values) => api.post(`/sms/${latest.id}/contact`, values)}
+          submitLabel="Link contact"
+        />
+      ) : thread.contact?.consent_sms ? (
+        <EntityForm
+          done="Message sent."
+          fields={[{ name: 'body', label: 'Reply', type: 'textarea', required: true, maxLength: 1600 }]}
+          mode="create"
+          onSubmit={(values) =>
+            sendSms({ ...values, to_number: thread.number, contact_id: thread.contact?.id })
+          }
+          submitLabel="Send"
+        />
+      ) : (
+        <p className="hint">This contact has not agreed to receive texts, so you cannot reply.</p>
+      )}
+    </Card>
+  )
 }

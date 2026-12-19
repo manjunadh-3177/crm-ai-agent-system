@@ -1,13 +1,19 @@
-"""Service for creating and managing in-app notifications."""
+"""In-app notifications.
+
+A notification without a user is for the whole team. Reading or deleting a team notification
+applies to everyone.
+"""
 
 from __future__ import annotations
 
+from typing import cast
 from uuid import UUID
 
-from sqlalchemy import select, update
+from fastapi import HTTPException, status
+from sqlalchemy import ColumnElement, CursorResult, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.notification import Notification
+from app.models import Notification
 
 
 async def create_notification(
@@ -20,104 +26,81 @@ async def create_notification(
     user_id: str | None = None,
     entity_type: str | None = None,
     entity_id: str | None = None,
-) -> Notification:
-    """Persist a new notification record."""
-    notification = Notification(
-        team_id=team_id,
-        user_id=user_id,
-        type=type,
-        title=title,
-        message=message,
-        entity_type=entity_type,
-        entity_id=entity_id,
-        is_read=False,
+) -> None:
+    """Add a notification. The caller commits."""
+    db.add(
+        Notification(
+            team_id=team_id,
+            user_id=user_id,
+            type=type,
+            title=title[:255],
+            message=message,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            is_read=False,
+        )
     )
-    db.add(notification)
-    # Caller is responsible for commit
-    return notification
+    await db.flush()
+
+
+def _visible_to(team_id: UUID, user_id: str) -> ColumnElement[bool]:
+    return (Notification.team_id == team_id) & or_(Notification.user_id.is_(None), Notification.user_id == user_id)
 
 
 async def list_notifications(
-    db: AsyncSession,
-    *,
-    team_id: UUID,
-    unread_only: bool = False,
-    limit: int = 50,
+    db: AsyncSession, *, team_id: UUID, user_id: str, unread_only: bool = False, limit: int = 50
 ) -> list[Notification]:
-    """Return notifications for a team, newest first."""
-    query = (
-        select(Notification)
-        .where(Notification.team_id == team_id)
-        .order_by(Notification.created_at.desc())
-        .limit(limit)
-    )
+    """Return the user's notifications, newest first."""
+    query = select(Notification).where(_visible_to(team_id, user_id))
     if unread_only:
         query = query.where(Notification.is_read.is_(False))
-    result = await db.execute(query)
-    return list(result.scalars().all())
+    result = await db.execute(query.order_by(Notification.created_at.desc()).limit(limit))
+    return list(result.scalars())
 
 
 async def mark_notification_read(
-    db: AsyncSession,
-    *,
-    notification_id: UUID,
-    team_id: UUID,
-) -> Notification | None:
-    """Mark a single notification as read."""
-    result = await db.execute(
-        select(Notification).where(
-            Notification.id == notification_id,
-            Notification.team_id == team_id,
-        )
+    db: AsyncSession, notification_id: UUID, *, team_id: UUID, user_id: str
+) -> Notification:
+    """Mark one notification as read."""
+    notification = await db.scalar(
+        select(Notification).where(_visible_to(team_id, user_id), Notification.id == notification_id)
     )
-    notification = result.scalar_one_or_none()
     if notification is None:
-        return None
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found.")
     notification.is_read = True
     await db.commit()
-    await db.refresh(notification)
     return notification
 
 
-async def mark_all_read(db: AsyncSession, *, team_id: UUID) -> int:
-    """Mark all unread notifications as read. Returns count updated."""
+async def mark_all_read(db: AsyncSession, *, team_id: UUID, user_id: str) -> int:
+    """Mark everything as read and return how many changed."""
     result = await db.execute(
         update(Notification)
-        .where(Notification.team_id == team_id, Notification.is_read.is_(False))
+        .where(_visible_to(team_id, user_id), Notification.is_read.is_(False))
         .values(is_read=True)
-        .returning(Notification.id)
+        .execution_options(synchronize_session=False)
     )
     await db.commit()
-    return len(result.fetchall())
+    return cast(CursorResult, result).rowcount
 
 
-async def delete_notification(
-    db: AsyncSession,
-    *,
-    notification_id: UUID,
-    team_id: UUID,
-) -> bool:
-    """Delete a notification. Returns True if deleted."""
+async def delete_notification(db: AsyncSession, notification_id: UUID, *, team_id: UUID, user_id: str) -> None:
+    """Delete one notification."""
     result = await db.execute(
-        select(Notification).where(
-            Notification.id == notification_id,
-            Notification.team_id == team_id,
-        )
+        delete(Notification)
+        .where(_visible_to(team_id, user_id), Notification.id == notification_id)
+        .execution_options(synchronize_session=False)
     )
-    notification = result.scalar_one_or_none()
-    if notification is None:
-        return False
-    await db.delete(notification)
     await db.commit()
-    return True
+    if cast(CursorResult, result).rowcount == 0:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found.")
 
 
-async def count_unread(db: AsyncSession, *, team_id: UUID) -> int:
-    """Return number of unread notifications for a team."""
-    result = await db.execute(
-        select(Notification).where(
-            Notification.team_id == team_id,
-            Notification.is_read.is_(False),
-        )
+async def count_unread(db: AsyncSession, *, team_id: UUID, user_id: str) -> int:
+    """Return the number for the badge."""
+    query = (
+        select(func.count())
+        .select_from(Notification)
+        .where(_visible_to(team_id, user_id), Notification.is_read.is_(False))
     )
-    return len(result.scalars().all())
+    return await db.scalar(query) or 0

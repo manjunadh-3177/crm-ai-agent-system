@@ -1,4 +1,4 @@
-"""Messaging provider abstractions."""
+"""Messaging provider interface."""
 
 from __future__ import annotations
 
@@ -6,18 +6,33 @@ from dataclasses import dataclass
 from typing import Protocol
 
 
-@dataclass(slots=True)
-class EmailSendResult:
-    """Normalized outbound email send result."""
+@dataclass(frozen=True, slots=True)
+class SendResult:
+    """Normalized outcome of an outbound message."""
 
     success: bool
-    message_id: str
     provider: str
-    detail: str
+    message_id: str | None = None
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class EmailContent:
+    subject: str
+    text: str
+    html: str
+    unsubscribe_url: str
 
 
 class EmailProvider(Protocol):
-    """Protocol for outbound email delivery providers."""
+    async def send_email(self, *, to: str, content: EmailContent, idempotency_key: str) -> SendResult:
+        """Deliver one email. Delivery problems are returned, not raised."""
+        ...
 
-    async def send_email(self, to_email: str, subject: str, body: str) -> EmailSendResult:
-        """Send an email and return a normalized result."""
+
+class SmsProvider(Protocol):
+    from_number: str
+
+    async def send_sms(self, *, to: str, body: str) -> SendResult:
+        """Deliver one text message. Delivery problems are returned, not raised."""
+        ...

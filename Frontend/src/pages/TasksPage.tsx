@@ -1,240 +1,154 @@
-import type { Note, Task } from "../lib/api";
-import type { PageProps } from "../types/appState";
-import { INITIAL_TASK_FORM } from "../types/appState";
-import { NoteSection } from "../components/NoteList";
+import { useState } from 'react'
+import { DataTable } from '../components/DataTable'
+import { FormDialog } from '../components/EntityForm'
+import { ContactLink } from '../components/records'
+import { Async, Badge, Button, ConfirmButton, Link, Page, Status, Tabs } from '../components/ui'
+import { api } from '../lib/api'
+import { formatDateTime, fullName, isPast } from '../lib/format'
+import { PRIORITIES, taskFields } from '../lib/forms'
+import { useAction, useQuery } from '../lib/query'
+import { useSession } from '../lib/session'
+import type { Contact, Deal, Task, User } from '../lib/types'
 
-export function TasksPage(props: PageProps) {
-  const {
-    data,
-    loading,
-    taskForm,
-    taskSubmitting,
-    onCreateTask,
-    onTaskFormChange,
-    onCompleteTask,
-    onDeleteTask,
-    selectedTaskId,
-    onSelectTask,
-    taskFilters,
-    onTaskFiltersChange,
-  } = props;
+type Filter = 'mine' | 'open' | 'done'
+const PRIORITY_ORDER = { high: 0, med: 1, low: 2 }
 
-  const filteredTasks = data.tasks.filter((t) => {
-    if (taskFilters.status && t.status !== taskFilters.status) return false;
-    if (taskFilters.priority && t.priority !== taskFilters.priority) return false;
-    return true;
-  });
+export default function TasksPage() {
+  const { me } = useSession()
+  const tasks = useQuery<Task[]>('/tasks')
+  const contacts = useQuery<Contact[]>('/contacts')
+  const deals = useQuery<Deal[]>('/deals')
+  const users = useQuery<User[]>('/users')
+  const [filter, setFilter] = useState<Filter>('mine')
+  const [editing, setEditing] = useState<Task | 'new' | null>(null)
+  const { busy, run } = useAction()
+  const task = editing === 'new' || editing === null ? undefined : editing
+  const choices =
+    contacts.data && deals.data && users.data
+      ? { contacts: contacts.data, deals: deals.data, users: users.data }
+      : null
 
-  function handleEdit(t: Task) {
-    onSelectTask(t.id);
-    onTaskFormChange({
-      title: t.title,
-      description: t.description ?? "",
-      due_at: t.due_at ? t.due_at.slice(0, 16) : "",
-      priority: t.priority,
-      status: t.status,
-      contact_id: t.contact_id ?? "",
-      deal_id: t.deal_id ?? "",
-      account_id: t.account_id ?? "",
-      assigned_user_id: t.assigned_user_id ?? "",
-    });
-  }
+  const matches = (item: Task) =>
+    filter === 'done'
+      ? item.status !== 'open'
+      : item.status === 'open' && (filter === 'open' || item.assigned_user_id === me.user_id)
+  const assignee = (item: Task) =>
+    users.data?.find((user) => user.id === item.assigned_user_id)?.full_name ?? 'Nobody'
 
   return (
-    <section className="stack">
-      <div className="panel-card">
-        <div className="form-header">
-          <h3>{selectedTaskId ? "✏️ Edit Task" : "📌 Add New Task"}</h3>
-        </div>
-        <form className="crm-form" onSubmit={onCreateTask}>
-          <div className="form-grid">
-            <div className="form-group">
-              <label>Title</label>
-              <input
-                required
-                value={taskForm.title}
-                onChange={(e) => onTaskFormChange({ ...taskForm, title: e.target.value })}
-                placeholder="Follow up on proposal..."
-              />
-            </div>
-            <div className="form-group">
-              <label>Priority</label>
-              <select
-                value={taskForm.priority}
-                onChange={(e) => onTaskFormChange({ ...taskForm, priority: e.target.value as Task["priority"] })}
-              >
-                <option value="low">Low</option>
-                <option value="med">Medium</option>
-                <option value="high">High</option>
-              </select>
-            </div>
-            <div className="form-group">
-              <label>Due Date</label>
-              <input
-                type="datetime-local"
-                value={taskForm.due_at}
-                onChange={(e) => onTaskFormChange({ ...taskForm, due_at: e.target.value })}
-              />
-            </div>
-            <div className="form-group">
-              <label>Assigned To (ID)</label>
-              <input
-                value={taskForm.assigned_user_id}
-                onChange={(e) => onTaskFormChange({ ...taskForm, assigned_user_id: e.target.value })}
-                placeholder={data.me?.user_id}
-              />
-            </div>
-            <div className="form-group">
-              <label>Link Contact</label>
-              <select
-                value={taskForm.contact_id}
-                onChange={(e) => onTaskFormChange({ ...taskForm, contact_id: e.target.value })}
-              >
-                <option value="">None</option>
-                {data.contacts.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.first_name} {c.last_name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="form-group">
-              <label>Link Deal</label>
-              <select
-                value={taskForm.deal_id}
-                onChange={(e) => onTaskFormChange({ ...taskForm, deal_id: e.target.value })}
-              >
-                <option value="">None</option>
-                {data.deals.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-          <div className="form-group full-width">
-            <label>Description</label>
-            <textarea
-              value={taskForm.description}
-              onChange={(e) => onTaskFormChange({ ...taskForm, description: e.target.value })}
-              rows={3}
-            />
-          </div>
-          <div className="form-actions">
-            {selectedTaskId && (
-              <button
-                className="text-button"
-                type="button"
-                onClick={() => {
-                  onSelectTask(null);
-                  onTaskFormChange(INITIAL_TASK_FORM);
-                }}
-              >
-                ❌ Cancel Edit
-              </button>
-            )}
-            <button className="primary-button" disabled={taskSubmitting} type="submit">
-              {taskSubmitting ? "💾 Saving..." : selectedTaskId ? "💾 Update Task" : "📌 Add Task"}
-            </button>
-          </div>
-        </form>
-      </div>
-
-      <div className="panel-card">
-        <div className="form-header">
-          <div>
-          <h3>📋 Tasks Hub</h3>
-            <p className="subtle-text">All tasks across the team.</p>
-          </div>
-          <div className="filter-row">
-            <select
-              value={taskFilters.status}
-              onChange={(e) => onTaskFiltersChange({ ...taskFilters, status: e.target.value })}
-            >
-              <option value="">All Statuses</option>
-              <option value="open">Open</option>
-              <option value="done">Done</option>
-              <option value="cancelled">Cancelled</option>
-            </select>
-            <select
-              value={taskFilters.priority}
-              onChange={(e) => onTaskFiltersChange({ ...taskFilters, priority: e.target.value })}
-            >
-              <option value="">All Priorities</option>
-              <option value="low">Low</option>
-              <option value="med">Medium</option>
-              <option value="high">High</option>
-            </select>
-          </div>
-        </div>
-
-        <div className="agent-activity-list">
-          {loading ? (
-            <p className="modal-copy">Loading tasks...</p>
-          ) : filteredTasks.length === 0 ? (
-            <p className="modal-copy">No tasks found matching filters.</p>
-          ) : (
-            filteredTasks.map((t) => (
-              <div key={t.id} className="meeting-activity-item">
-                <div className="meeting-row-header">
-                  <div className="stack-tight">
-                    <div className="row-align">
-                      <strong>{t.title}</strong>
-                      <span className={`status-pill ${t.status}`}>{t.status}</span>
-                      <span className={`type-tag`}>{t.priority}</span>
-                    </div>
-                    {t.due_at && (
-                      <span className="subtle-text">Due: {new Date(t.due_at).toLocaleString()}</span>
+    <Page
+      actions={
+        <Button disabled={!choices} onClick={() => setEditing('new')} variant="primary">
+          Add task
+        </Button>
+      }
+      title="Tasks"
+    >
+      <Async query={tasks}>
+        {(items) => (
+          <DataTable
+            columns={[
+              {
+                header: 'Task',
+                render: (item) => (
+                  <>
+                    <strong>{item.title}</strong>
+                    {item.description && <small className="block">{item.description}</small>}
+                  </>
+                ),
+                sortBy: (item) => item.title,
+              },
+              {
+                header: 'Priority',
+                render: (item) => (
+                  <Badge tone={item.priority === 'high' ? 'warning' : 'neutral'}>
+                    {PRIORITIES.find((option) => option.value === item.priority)?.label}
+                  </Badge>
+                ),
+                sortBy: (item) => PRIORITY_ORDER[item.priority],
+              },
+              {
+                header: 'Due',
+                render: (item) => (
+                  <>
+                    {formatDateTime(item.due_at)}{' '}
+                    {item.status === 'open' && isPast(item.due_at) && <Badge tone="bad">Overdue</Badge>}
+                  </>
+                ),
+                sortBy: (item) => item.due_at ?? '9999',
+              },
+              {
+                header: 'About',
+                render: (item) =>
+                  item.deal ? (
+                    <Link to={`/deals/${item.deal.id}`}>{item.deal.name}</Link>
+                  ) : (
+                    <ContactLink contact={item.contact} />
+                  ),
+              },
+              { header: 'Assigned to', render: assignee, sortBy: assignee },
+              {
+                header: '',
+                render: (item) => (
+                  <div className="actions">
+                    {item.status === 'open' ? (
+                      <Button
+                        disabled={busy}
+                        onClick={() => void run(() => api.post(`/tasks/${item.id}/done`), 'Task done.')}
+                        small
+                        variant="primary"
+                      >
+                        Done
+                      </Button>
+                    ) : (
+                      <Status value={item.status} />
                     )}
+                    <Button disabled={!choices} onClick={() => setEditing(item)} small>
+                      Edit
+                    </Button>
+                    <ConfirmButton
+                      action={() => api.delete(`/tasks/${item.id}`)}
+                      done="Task deleted."
+                      question={`This deletes "${item.title}".`}
+                      small
+                    >
+                      Delete
+                    </ConfirmButton>
                   </div>
-                  <div className="filter-row compact-actions">
-                    {t.status === "open" && (
-                      <button className="text-button" onClick={() => void onCompleteTask(t.id)}>
-                        ✅ Mark Done
-                      </button>
-                    )}
-                    <button className="text-button" onClick={() => handleEdit(t)}>
-                      ✏️ Edit
-                    </button>
-                    <button className="text-button danger-text" onClick={() => void onDeleteTask(t.id)}>
-                      🗑️ Delete
-                    </button>
-                  </div>
-                </div>
-                {(t.contact || t.deal || t.account) && (
-                  <div className="meeting-tags">
-                    {t.contact && <span className="location-tag">Contact: {t.contact.first_name} {t.contact.last_name}</span>}
-                    {t.deal && <span className="location-tag">Deal: {t.deal.name}</span>}
-                    {t.account && <span className="location-tag">Account: {t.account.name}</span>}
-                  </div>
-                )}
-                {t.description && <p className="meeting-desc-preview">{t.description}</p>}
-                {selectedTaskId === t.id && (
-                  <div style={{ marginTop: "16px", paddingTop: "16px", borderTop: "1px solid #eee" }}>
-                    <NoteSection
-                      entityType="task"
-                      entityId={t.id}
-                      notes={data.activityFeed.filter(item => item.type === "note").map(item => ({
-                        id: item.id,
-                        team_id: data.me?.team_id || "",
-                        body: item.description,
-                        entity_type: item.entity_type || "",
-                        entity_id: item.entity_id || "",
-                        created_by_user_id: item.actor_id,
-                        created_at: item.time,
-                        updated_at: item.time
-                      })) as Note[]}
-                      onCreateNote={props.onCreateNote}
-                      onDeleteNote={props.onDeleteNote}
-                    />
-                  </div>
-                )}
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-    </section>
-  );
+                ),
+              },
+            ]}
+            empty="No tasks here."
+            filters={
+              <Tabs
+                label="Show"
+                onChange={setFilter}
+                options={[
+                  { value: 'mine', label: 'Mine' },
+                  { value: 'open', label: 'All open' },
+                  { value: 'done', label: 'Finished' },
+                ]}
+                value={filter}
+              />
+            }
+            rows={items.filter(matches)}
+            searchText={(item) =>
+              [item.title, item.description, item.deal?.name, item.contact && fullName(item.contact)].join(' ')
+            }
+          />
+        )}
+      </Async>
+      {editing && choices && (
+        <FormDialog
+          done="Task saved."
+          fields={taskFields(choices, task, me.user_id)}
+          mode={task ? 'edit' : 'create'}
+          onClose={() => setEditing(null)}
+          onSubmit={(values) => (task ? api.patch(`/tasks/${task.id}`, values) : api.post('/tasks', values))}
+          submitLabel="Save"
+          title={task ? 'Edit task' : 'Add task'}
+        />
+      )}
+    </Page>
+  )
 }

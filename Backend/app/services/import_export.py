@@ -1,107 +1,380 @@
-"""CSV import/export and bulk operation helpers."""
+"""CSV import and export."""
 
 from __future__ import annotations
 
 import csv
 import io
-from collections.abc import Callable
+import re
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 from fastapi import HTTPException, UploadFile, status
-from sqlalchemy import delete, select
+from pydantic import BaseModel, ValidationError
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models import Account, Contact, Deal, DealLineItem, DealStage, Product
+from app.ai.agents.lead_intelligence import score_contact
+from app.models import Account, Contact, Deal, Product
 from app.schemas.crm import (
     AccountCreate,
-    BulkDealStageUpdateRequest,
-    BulkDeleteRequest,
-    BulkOperationResponse,
     ContactCreate,
+    ImportPreviewResponse,
     ImportResultResponse,
     ImportRowError,
     ProductCreate,
 )
 from app.services.audit import log_audit
+from app.services.consent import record_consent
+
+MAX_IMPORT_BYTES = 5_000_000
+MAX_IMPORT_ROWS = 10_000
+MAX_REPORTED_ERRORS = 200
+PREVIEW_ROWS = 5
+
+Row = dict[str, str]
 
 
-@dataclass(slots=True)
-class CsvDefinition:
-    entity: str
-    headers: list[str]
-    duplicate_field: str
+@dataclass(frozen=True, slots=True)
+class _ImportSpec:
+    """How one kind of CSV file is read."""
+
+    model: type[Any]
+    schema: type[BaseModel]
+    unique_field: str
+    # Field -> other header names that mean the same thing.
+    fields: dict[str, tuple[str, ...]]
+    required: tuple[tuple[str, ...], ...]
 
 
-CONTACTS_CSV = CsvDefinition(
-    entity="contacts",
-    headers=["first_name", "last_name", "email", "phone", "consent_sms", "consent_email"],
-    duplicate_field="email",
-)
-ACCOUNTS_CSV = CsvDefinition(
-    entity="accounts",
-    headers=["name", "domain", "industry"],
-    duplicate_field="name",
-)
-PRODUCTS_CSV = CsvDefinition(
-    entity="products",
-    headers=["name", "sku", "description", "price", "currency"],
-    duplicate_field="sku",
-)
+_SPECS: dict[str, _ImportSpec] = {
+    "contacts": _ImportSpec(
+        model=Contact,
+        schema=ContactCreate,
+        unique_field="email",
+        fields={
+            "first_name": ("first", "given_name", "firstname"),
+            "last_name": ("last", "surname", "family_name", "lastname"),
+            "name": ("full_name", "contact_name", "contact"),
+            "email": ("email_address", "work_email", "e_mail"),
+            "phone": ("phone_number", "mobile", "mobile_phone", "telephone"),
+            "job_title": ("title", "position", "role"),
+            "account": ("company", "account_name", "company_name", "organization"),
+            "description": ("notes",),
+            "consent_email": ("email_consent", "email_opt_in"),
+            "consent_sms": ("sms_consent", "sms_opt_in"),
+        },
+        required=(("email",), ("first_name", "name")),
+    ),
+    "accounts": _ImportSpec(
+        model=Account,
+        schema=AccountCreate,
+        unique_field="name",
+        fields={
+            "name": ("company", "account", "account_name", "company_name"),
+            "domain": ("website", "url"),
+            "industry": ("sector",),
+        },
+        required=(("name",),),
+    ),
+    "products": _ImportSpec(
+        model=Product,
+        schema=ProductCreate,
+        unique_field="sku",
+        fields={
+            "name": ("product", "product_name"),
+            "sku": ("code", "product_code"),
+            "price": ("unit_price", "amount"),
+            "currency": (),
+            "description": (),
+        },
+        required=(("name",), ("sku",), ("price",)),
+    ),
+}
 
 
-async def export_contacts_csv(db: AsyncSession, *, team_id: UUID) -> str:
-    contacts = list(
-        (
-            await db.execute(select(Contact).where(Contact.team_id == team_id).order_by(Contact.created_at))
-        ).scalars()
+# --- Import -------------------------------------------------------------------
+
+
+async def read_upload(file: UploadFile) -> bytes:
+    """Read an uploaded file without accepting an unbounded one."""
+    content = await file.read(MAX_IMPORT_BYTES + 1)
+    if len(content) > MAX_IMPORT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"The file is larger than {MAX_IMPORT_BYTES // 1_000_000} MB. Split it and import each part.",
+        )
+    return content
+
+
+def preview_csv(content: bytes, *, entity: str) -> ImportPreviewResponse:
+    """Return the headers, the first rows and a suggested mapping."""
+    headers, rows = _read_csv(content)
+    return ImportPreviewResponse(
+        headers=headers,
+        rows=rows[:PREVIEW_ROWS],
+        row_count=len(rows),
+        suggested_map=suggest_column_map(headers, _SPECS[entity]),
     )
-    return _write_csv(
-        CONTACTS_CSV.headers,
-        [
-            {
-                "first_name": contact.first_name,
-                "last_name": contact.last_name,
-                "email": contact.email,
-                "phone": contact.phone or "",
-                "consent_sms": str(contact.consent_sms).lower(),
-                "consent_email": str(contact.consent_email).lower(),
-            }
-            for contact in contacts
-        ],
-    )
 
 
-async def export_accounts_csv(db: AsyncSession, *, team_id: UUID) -> str:
-    accounts = list(
-        (await db.execute(select(Account).where(Account.team_id == team_id).order_by(Account.created_at))).scalars()
-    )
-    return _write_csv(
-        ACCOUNTS_CSV.headers,
-        [
-            {
-                "name": account.name,
-                "domain": account.domain or "",
-                "industry": account.industry or "",
-            }
-            for account in accounts
-        ],
-    )
+def suggest_column_map(headers: list[str], spec: _ImportSpec) -> dict[str, str]:
+    """Match file headers to fields by name, ignoring case, spaces and order."""
+    by_name: dict[str, str] = {}
+    for header in headers:
+        by_name.setdefault(re.sub(r"[^a-z0-9]+", "_", header.lower()).strip("_"), header)
+    mapping: dict[str, str] = {}
+    for field, aliases in spec.fields.items():
+        match = next((by_name[name] for name in (field, *aliases) if name in by_name), None)
+        if match is not None and match not in mapping.values():
+            mapping[field] = match
+    return mapping
 
 
-async def export_deals_csv(db: AsyncSession, *, team_id: UUID) -> str:
-    deals = list(
-        (
-            await db.execute(
-                select(Deal)
-                .options(selectinload(Deal.stage), selectinload(Deal.contact), selectinload(Deal.account))
-                .where(Deal.team_id == team_id)
-                .order_by(Deal.created_at)
+async def run_import(
+    db: AsyncSession,
+    *,
+    entity: str,
+    content: bytes,
+    team_id: UUID,
+    actor_id: str | None = None,
+    column_map: dict[str, str] | None = None,
+) -> ImportResultResponse:
+    """Import every valid row. A bad row is reported and does not stop the others."""
+    spec = _SPECS[entity]
+    headers, rows = _read_csv(content)
+    mapping = _check_mapping(column_map, headers, spec) if column_map else suggest_column_map(headers, spec)
+    for options in spec.required:
+        if not any(option in mapping for option in options):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"The file needs a column for {' or '.join(options).replace('_', ' ')}.",
             )
-        ).scalars()
+
+    column = getattr(spec.model, spec.unique_field)
+    seen = set(await db.scalars(select(func.lower(column)).where(spec.model.team_id == team_id)))
+    create: Callable[[Row], Awaitable[None]] = _Creator(db, spec, team_id=team_id, actor_id=actor_id).create
+    created = skipped = failed = 0
+    errors: list[ImportRowError] = []
+
+    for number, raw_row in enumerate(rows, start=2):
+        values = {field: raw_row.get(header, "") for field, header in mapping.items()}
+        key = values.get(spec.unique_field, "").lower()
+        message = None
+        if key and key in seen:
+            skipped += 1
+            message = f"Skipped: this {spec.unique_field} already exists."
+        else:
+            try:
+                # A savepoint keeps the earlier rows when this one is rejected by the database.
+                async with db.begin_nested():
+                    await create(values)
+                created += 1
+                seen.add(key)
+            except ValidationError as exc:
+                failed += 1
+                message = _explain(exc)
+            except IntegrityError:
+                failed += 1
+                message = "This row conflicts with an existing record."
+        if message and len(errors) < MAX_REPORTED_ERRORS:
+            errors.append(ImportRowError(row_number=number, message=message, row=raw_row))
+
+    await log_audit(
+        db,
+        action="import.completed",
+        entity_type=entity,
+        actor_type="user",
+        team_id=team_id,
+        actor_id=actor_id,
+        metadata={"created": created, "skipped": skipped, "failed": failed},
+    )
+    await db.commit()
+    return ImportResultResponse(entity=entity, created=created, skipped=skipped, failed=failed, errors=errors)
+
+
+class _Creator:
+    """Turns a row into a record."""
+
+    def __init__(self, db: AsyncSession, spec: _ImportSpec, *, team_id: UUID, actor_id: str | None) -> None:
+        self.db = db
+        self.spec = spec
+        self.team_id = team_id
+        self.actor_id = actor_id
+        self._accounts: dict[str, UUID] = {}
+
+    async def create(self, values: Row) -> None:
+        values = {field: value for field, value in values.items() if value}
+        account_name = values.pop("account", None)
+        full_name = values.pop("name", None) if self.spec.model is Contact else None
+        if full_name:
+            first, _, last = full_name.partition(" ")
+            values.setdefault("first_name", first)
+            values.setdefault("last_name", last.strip())
+        record = self.spec.model(team_id=self.team_id, **self.spec.schema.model_validate(values).model_dump())
+        if not isinstance(record, Contact):
+            self.db.add(record)
+            await self.db.flush()
+            return
+
+        if account_name:
+            record.account_id = await self._account_id(account_name)
+        record.lead_score, record.lead_tier, record.lead_reason = score_contact(record)
+        self.db.add(record)
+        await self.db.flush()
+        for channel in ("email", "sms"):
+            if getattr(record, f"consent_{channel}"):
+                await record_consent(
+                    self.db, record, channel=channel, granted=True, source="import", actor_id=self.actor_id
+                )
+
+    async def _account_id(self, name: str) -> UUID:
+        """Link to the account with this name, creating it when there is none."""
+        key = name.lower()
+        account_id = self._accounts.get(key)
+        # The cached account may have been rolled back together with the row that created it.
+        if account_id is None or await self.db.scalar(select(Account.id).where(Account.id == account_id)) is None:
+            account_id = await self.db.scalar(
+                select(Account.id).where(Account.team_id == self.team_id, func.lower(Account.name) == key).limit(1)
+            )
+        if account_id is None:
+            account = Account(team_id=self.team_id, name=name[:255])
+            self.db.add(account)
+            await self.db.flush()
+            account_id = account.id
+        self._accounts[key] = account_id
+        return account_id
+
+
+def _read_csv(content: bytes) -> tuple[list[str], list[Row]]:
+    try:
+        text = content.decode("utf-8-sig")
+        reader = csv.DictReader(io.StringIO(text, newline=""))
+        headers = [header for header in (reader.fieldnames or []) if header and header.strip()]
+        if not headers:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="The file has no header row.")
+        rows: list[Row] = []
+        for raw in reader:
+            row = {header: _unescape((raw.get(header) or "").strip()) for header in headers}
+            if any(row.values()):
+                rows.append(row)
+            if len(rows) > MAX_IMPORT_ROWS:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"The file has more than {MAX_IMPORT_ROWS:,} rows. Split it and import each part.",
+                )
+    except UnicodeDecodeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Save the file as UTF-8 CSV and try again."
+        ) from exc
+    except csv.Error as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="The file is not a valid CSV.") from exc
+    return headers, rows
+
+
+def _check_mapping(column_map: dict[str, str], headers: list[str], spec: _ImportSpec) -> dict[str, str]:
+    mapping = {field: header for field, header in column_map.items() if header}
+    for field, header in mapping.items():
+        if field not in spec.fields:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unknown field: {field}.")
+        if header not in headers:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=f"The file has no column named {header}."
+            )
+    return mapping
+
+
+def _explain(error: ValidationError) -> str:
+    """Turn validation errors into one readable sentence per field."""
+    problems = []
+    for item in error.errors():
+        field = str(item["loc"][0]).replace("_", " ") if item["loc"] else "row"
+        text = "is required" if item["type"] == "missing" else item["msg"].removeprefix("Value error, ")
+        problems.append(f"{field}: {text}")
+    return "; ".join(problems)
+
+
+# --- Export -------------------------------------------------------------------
+
+
+async def export_csv(db: AsyncSession, entity: str, *, team_id: UUID, actor_id: str | None = None) -> str:
+    """Export all records of one kind. The result can be imported again."""
+    headers, rows = await _EXPORTS[entity](db, team_id)
+    await log_audit(
+        db,
+        action="export.generated",
+        entity_type=entity,
+        actor_type="user",
+        team_id=team_id,
+        actor_id=actor_id,
+        metadata={"rows": len(rows)},
+    )
+    await db.commit()
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(headers)
+    writer.writerows([_escape(value) for value in row] for row in rows)
+    return buffer.getvalue()
+
+
+Export = tuple[list[str], list[Iterable[Any]]]
+
+
+async def _export_contacts(db: AsyncSession, team_id: UUID) -> Export:
+    contacts = await db.scalars(
+        select(Contact)
+        .options(selectinload(Contact.account))
+        .where(Contact.team_id == team_id)
+        .order_by(Contact.created_at)
+    )
+    headers = [
+        "first_name",
+        "last_name",
+        "email",
+        "phone",
+        "job_title",
+        "account",
+        "description",
+        "consent_email",
+        "consent_sms",
+    ]
+    return headers, [
+        (
+            contact.first_name,
+            contact.last_name,
+            contact.email,
+            contact.phone,
+            contact.job_title,
+            contact.account.name if contact.account else None,
+            contact.description,
+            contact.consent_email,
+            contact.consent_sms,
+        )
+        for contact in contacts
+    ]
+
+
+async def _export_accounts(db: AsyncSession, team_id: UUID) -> Export:
+    accounts = await db.scalars(select(Account).where(Account.team_id == team_id).order_by(Account.created_at))
+    return ["name", "domain", "industry"], [(account.name, account.domain, account.industry) for account in accounts]
+
+
+async def _export_products(db: AsyncSession, team_id: UUID) -> Export:
+    products = await db.scalars(select(Product).where(Product.team_id == team_id).order_by(Product.created_at))
+    return ["name", "sku", "description", "price", "currency"], [
+        (product.name, product.sku, product.description, product.price, product.currency) for product in products
+    ]
+
+
+async def _export_deals(db: AsyncSession, team_id: UUID) -> Export:
+    deals = await db.scalars(
+        select(Deal)
+        .options(selectinload(Deal.stage), selectinload(Deal.contact), selectinload(Deal.account))
+        .where(Deal.team_id == team_id)
+        .order_by(Deal.created_at)
     )
     headers = [
         "name",
@@ -113,636 +386,40 @@ async def export_deals_csv(db: AsyncSession, *, team_id: UUID) -> str:
         "contact_email",
         "account_name",
     ]
-    return _write_csv(
-        headers,
-        [
-            {
-                "name": deal.name,
-                "amount": str(deal.amount) if deal.amount is not None else "",
-                "currency": deal.currency,
-                "probability": str(deal.probability) if deal.probability is not None else "",
-                "expected_close_date": deal.expected_close_date.isoformat() if deal.expected_close_date else "",
-                "stage": deal.stage.name if deal.stage else "",
-                "contact_email": deal.contact.email if deal.contact else "",
-                "account_name": deal.account.name if deal.account else "",
-            }
-            for deal in deals
-        ],
-    )
-
-
-async def export_products_csv(db: AsyncSession, *, team_id: UUID) -> str:
-    products = list(
-        (await db.execute(select(Product).where(Product.team_id == team_id).order_by(Product.created_at))).scalars()
-    )
-    return _write_csv(
-        PRODUCTS_CSV.headers,
-        [
-            {
-                "name": product.name,
-                "sku": product.sku,
-                "description": product.description or "",
-                "price": str(product.price),
-                "currency": product.currency,
-            }
-            for product in products
-        ],
-    )
-
-
-async def import_contacts_csv(
-    db: AsyncSession,
-    file: UploadFile,
-    *,
-    team_id: UUID,
-    actor_id: str | None = None,
-) -> ImportResultResponse:
-    content = await file.read()
-    return await _run_import_from_content(
-        db,
-        filename=file.filename or "contacts.csv",
-        content=content,
-        definition=CONTACTS_CSV,
-        team_id=team_id,
-        actor_id=actor_id,
-        existing_values=await _load_existing_values(db, Contact, "email", team_id=team_id),
-        row_builder=_build_contact_payload,
-        row_creator=lambda payload: Contact(team_id=team_id, **payload.model_dump()),
-    )
-
-
-async def import_accounts_csv(
-    db: AsyncSession,
-    file: UploadFile,
-    *,
-    team_id: UUID,
-    actor_id: str | None = None,
-) -> ImportResultResponse:
-    content = await file.read()
-    return await _run_import_from_content(
-        db,
-        filename=file.filename or "accounts.csv",
-        content=content,
-        definition=ACCOUNTS_CSV,
-        team_id=team_id,
-        actor_id=actor_id,
-        existing_values=await _load_existing_values(db, Account, "name", team_id=team_id),
-        row_builder=_build_account_payload,
-        row_creator=lambda payload: Account(team_id=team_id, **payload.model_dump()),
-    )
-
-
-async def import_products_csv(
-    db: AsyncSession,
-    file: UploadFile,
-    *,
-    team_id: UUID,
-    actor_id: str | None = None,
-) -> ImportResultResponse:
-    content = await file.read()
-    return await _run_import_from_content(
-        db,
-        filename=file.filename or "products.csv",
-        content=content,
-        definition=PRODUCTS_CSV,
-        team_id=team_id,
-        actor_id=actor_id,
-        existing_values=await _load_existing_values(db, Product, "sku", team_id=team_id),
-        row_builder=_build_product_payload,
-        row_creator=lambda payload: Product(team_id=team_id, **payload.model_dump()),
-    )
-
-
-async def run_import_from_bytes(
-    db: AsyncSession,
-    *,
-    entity: str,
-    filename: str,
-    content: bytes,
-    team_id: UUID,
-    actor_id: str | None = None,
-    column_map: dict[str, str] | None = None,
-) -> ImportResultResponse:
-    """Run an import from in-memory file bytes for background jobs."""
-    if entity == "contacts":
-        if column_map:
-            return await import_contacts_csv_mapped_content(
-                db,
-                filename=filename,
-                content=content,
-                team_id=team_id,
-                actor_id=actor_id,
-                column_map=column_map,
-            )
-        return await _run_import_from_content(
-            db,
-            filename=filename,
-            content=content,
-            definition=CONTACTS_CSV,
-            team_id=team_id,
-            actor_id=actor_id,
-            existing_values=await _load_existing_values(db, Contact, "email", team_id=team_id),
-            row_builder=_build_contact_payload,
-            row_creator=lambda payload: Contact(team_id=team_id, **payload.model_dump()),
-        )
-    if entity == "accounts":
-        return await _run_import_from_content(
-            db,
-            filename=filename,
-            content=content,
-            definition=ACCOUNTS_CSV,
-            team_id=team_id,
-            actor_id=actor_id,
-            existing_values=await _load_existing_values(db, Account, "name", team_id=team_id),
-            row_builder=_build_account_payload,
-            row_creator=lambda payload: Account(team_id=team_id, **payload.model_dump()),
-        )
-    if entity == "products":
-        return await _run_import_from_content(
-            db,
-            filename=filename,
-            content=content,
-            definition=PRODUCTS_CSV,
-            team_id=team_id,
-            actor_id=actor_id,
-            existing_values=await _load_existing_values(db, Product, "sku", team_id=team_id),
-            row_builder=_build_product_payload,
-            row_creator=lambda payload: Product(team_id=team_id, **payload.model_dump()),
-        )
-    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unsupported import entity '{entity}'.")
-
-
-async def bulk_delete_contacts(
-    db: AsyncSession,
-    payload: BulkDeleteRequest,
-    *,
-    team_id: UUID,
-    actor_id: str | None = None,
-) -> BulkOperationResponse:
-    return await _bulk_delete(
-        db,
-        model=Contact,
-        ids=payload.ids,
-        team_id=team_id,
-        actor_id=actor_id,
-        entity_type="contact",
-    )
-
-
-async def bulk_delete_products(
-    db: AsyncSession,
-    payload: BulkDeleteRequest,
-    *,
-    team_id: UUID,
-    actor_id: str | None = None,
-) -> BulkOperationResponse:
-    rows = list(
+    return headers, [
         (
-            await db.execute(
-                select(Product.id).where(Product.team_id == team_id, Product.id.in_(payload.ids))
-            )
-        ).scalars()
-    )
-    if not rows:
-        return BulkOperationResponse(processed=0, skipped=len(payload.ids))
-
-    referenced_ids = set(
-        (
-            await db.execute(
-                select(DealLineItem.product_id).where(
-                    DealLineItem.team_id == team_id,
-                    DealLineItem.product_id.in_(rows),
-                )
-            )
-        ).scalars()
-    )
-    deletable_ids = [row for row in rows if row not in referenced_ids]
-    if deletable_ids:
-        await db.execute(delete(Product).where(Product.team_id == team_id, Product.id.in_(deletable_ids)))
-    await log_audit(
-        db,
-        action="bulk.updated",
-        entity_type="product",
-        actor_type="user",
-        team_id=team_id,
-        actor_id=actor_id,
-        metadata={
-            "operation": "bulk_delete",
-            "processed_ids": [str(item) for item in deletable_ids],
-            "skipped_ids": [str(item) for item in referenced_ids],
-        },
-    )
-    await db.commit()
-    return BulkOperationResponse(
-        processed=len(deletable_ids),
-        skipped=max(len(payload.ids) - len(deletable_ids), 0),
-    )
-
-
-async def bulk_update_deal_stage(
-    db: AsyncSession,
-    payload: BulkDealStageUpdateRequest,
-    *,
-    team_id: UUID,
-    actor_id: str | None = None,
-) -> BulkOperationResponse:
-    stage = await db.get(DealStage, payload.stage_id)
-    if stage is None or stage.team_id != team_id:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stage not found.")
-
-    deals = list(
-        (
-            await db.execute(
-                select(Deal).where(Deal.team_id == team_id, Deal.id.in_(payload.ids))
-            )
-        ).scalars()
-    )
-
-    for deal in deals:
-        deal.stage_id = payload.stage_id
-
-    if deals:
-        await log_audit(
-            db,
-            action="bulk.updated",
-            entity_type="deal",
-            actor_type="user",
-            team_id=team_id,
-            actor_id=actor_id,
-            metadata={
-                "operation": "bulk_stage",
-                "stage_id": str(payload.stage_id),
-                "processed_ids": [str(deal.id) for deal in deals],
-            },
+            deal.name,
+            deal.amount,
+            deal.currency,
+            deal.probability,
+            deal.expected_close_date,
+            deal.stage.name,
+            deal.contact.email if deal.contact else None,
+            deal.account.name if deal.account else None,
         )
-        await db.commit()
-
-    return BulkOperationResponse(processed=len(deals), skipped=max(len(payload.ids) - len(deals), 0))
-
-
-async def _bulk_delete(
-    db: AsyncSession,
-    *,
-    model: type[Any],
-    ids: list[UUID],
-    team_id: UUID,
-    actor_id: str | None,
-    entity_type: str,
-) -> BulkOperationResponse:
-    rows = list(
-        (
-            await db.execute(
-                select(model.id).where(model.team_id == team_id, model.id.in_(ids))
-            )
-        ).scalars()
-    )
-    if not rows:
-        return BulkOperationResponse(processed=0, skipped=len(ids))
-
-    await db.execute(delete(model).where(model.team_id == team_id, model.id.in_(rows)))
-    await log_audit(
-        db,
-        action="bulk.updated",
-        entity_type=entity_type,
-        actor_type="user",
-        team_id=team_id,
-        actor_id=actor_id,
-        metadata={"operation": "bulk_delete", "processed_ids": [str(item) for item in rows]},
-    )
-    await db.commit()
-    return BulkOperationResponse(processed=len(rows), skipped=max(len(ids) - len(rows), 0))
+        for deal in deals
+    ]
 
 
-async def _run_import_from_content(
-    db: AsyncSession,
-    *,
-    filename: str,
-    content: bytes,
-    definition: CsvDefinition,
-    team_id: UUID,
-    actor_id: str | None,
-    existing_values: set[str],
-    row_builder: Callable[[dict[str, str]], Any],
-    row_creator: Callable[[Any], Any],
-) -> ImportResultResponse:
-    await log_audit(
-        db,
-        action="import.started",
-        entity_type=definition.entity,
-        actor_type="user",
-        team_id=team_id,
-        actor_id=actor_id,
-        metadata={"filename": filename or f"{definition.entity}.csv"},
-    )
-    await db.commit()
-
-    rows = _read_csv_rows_from_bytes(content, expected_headers=definition.headers)
-    seen_values = set(existing_values)
-    created = 0
-    skipped = 0
-    errors: list[ImportRowError] = []
-
-    for row_number, row in rows:
-        key = row.get(definition.duplicate_field, "").strip().lower()
-        if key and key in seen_values:
-            skipped += 1
-            errors.append(
-                ImportRowError(
-                    row_number=row_number,
-                    message=f"Duplicate {definition.duplicate_field} detected.",
-                    row=row,
-                )
-            )
-            continue
-
-        try:
-            payload = row_builder(row)
-            model = row_creator(payload)
-            db.add(model)
-            await db.commit()
-            created += 1
-            if key:
-                seen_values.add(key)
-        except Exception as exc:
-            await db.rollback()
-            errors.append(
-                ImportRowError(
-                    row_number=row_number,
-                    message=str(exc),
-                    row=row,
-                )
-            )
-
-    result = ImportResultResponse(
-        entity=definition.entity,
-        created=created,
-        skipped=skipped,
-        failed=len(errors) - skipped,
-        errors=errors,
-    )
-    await log_audit(
-        db,
-        action="import.completed",
-        entity_type=definition.entity,
-        actor_type="user",
-        team_id=team_id,
-        actor_id=actor_id,
-        metadata={
-            "created": result.created,
-            "skipped": result.skipped,
-            "failed": result.failed,
-        },
-    )
-    await db.commit()
-    return result
+_EXPORTS: dict[str, Callable[[AsyncSession, UUID], Awaitable[Export]]] = {
+    "contacts": _export_contacts,
+    "accounts": _export_accounts,
+    "products": _export_products,
+    "deals": _export_deals,
+}
 
 
-async def _load_existing_values(
-    db: AsyncSession,
-    model: type[Any],
-    field_name: str,
-    *,
-    team_id: UUID,
-) -> set[str]:
-    field = getattr(model, field_name)
-    result = await db.execute(select(field).where(model.team_id == team_id))
-    return {str(value).strip().lower() for value in result.scalars().all() if value}
+def _escape(value: Any) -> str:
+    """Stop spreadsheets from running a cell as a formula. Phone numbers are safe as they are."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return str(value).lower()
+    text = str(value)
+    is_number = re.fullmatch(r"[+-]?\d+(\.\d+)?", text) is not None
+    return f"'{text}" if text.startswith(("=", "+", "-", "@", "\t", "\r")) and not is_number else text
 
 
-def _read_csv_rows_from_bytes(raw: bytes, *, expected_headers: list[str]) -> list[tuple[int, dict[str, str]]]:
-    try:
-        text = raw.decode("utf-8-sig")
-    except UnicodeDecodeError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="CSV file must be UTF-8 encoded.") from exc
-
-    reader = csv.DictReader(io.StringIO(text))
-    if reader.fieldnames is None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="CSV file is missing headers.")
-    validate_headers(reader.fieldnames, expected_headers)
-
-    return [(index, {key: (value or "").strip() for key, value in row.items()}) for index, row in enumerate(reader, start=2)]
-
-
-def validate_headers(file_headers: list[str] | None, expected_headers: list[str]) -> None:
-    normalized = [header.strip() for header in (file_headers or [])]
-    if normalized != expected_headers:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid CSV headers. Expected: {', '.join(expected_headers)}",
-        )
-
-
-def _write_csv(headers: list[str], rows: list[dict[str, str]]) -> str:
-    buffer = io.StringIO()
-    writer = csv.DictWriter(buffer, fieldnames=headers)
-    writer.writeheader()
-    writer.writerows(rows)
-    return buffer.getvalue()
-
-
-def _build_contact_payload(row: dict[str, str]) -> ContactCreate:
-    return ContactCreate(
-        first_name=row["first_name"],
-        last_name=row["last_name"],
-        email=row["email"],
-        phone=row["phone"] or None,
-        consent_sms=_parse_bool(row["consent_sms"]),
-        consent_email=_parse_bool(row["consent_email"]),
-    )
-
-
-def _build_account_payload(row: dict[str, str]) -> AccountCreate:
-    return AccountCreate(
-        name=row["name"],
-        domain=row["domain"] or None,
-        industry=row["industry"] or None,
-    )
-
-
-def _build_product_payload(row: dict[str, str]) -> ProductCreate:
-    return ProductCreate(
-        name=row["name"],
-        sku=row["sku"],
-        description=row["description"] or None,
-        price=Decimal(row["price"]),
-        currency=row["currency"] or "USD",
-        custom_fields={},
-    )
-
-
-def _parse_bool(value: str) -> bool:
-    return value.strip().lower() in {"1", "true", "yes", "y"}
-
-
-# ── V1 Mapped Import ───────────────────────────────────────────────────────
-
-
-async def preview_csv(file: UploadFile) -> dict:
-    """Read CSV and return detected headers + first 5 data rows."""
-    raw = await file.read()
-    try:
-        text = raw.decode("utf-8-sig")
-    except UnicodeDecodeError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="CSV file must be UTF-8 encoded.",
-        ) from exc
-
-    reader = csv.DictReader(io.StringIO(text))
-    if not reader.fieldnames:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="CSV file is missing headers.",
-        )
-
-    headers = list(reader.fieldnames)
-    preview_rows: list[dict[str, str]] = []
-    for _i, row in enumerate(reader):
-        if _i >= 5:
-            break
-        preview_rows.append({k: (v or "").strip() for k, v in row.items()})
-
-    return {"headers": headers, "preview": preview_rows}
-
-
-async def import_contacts_csv_mapped(
-    db: AsyncSession,
-    file: UploadFile,
-    *,
-    team_id: UUID,
-    actor_id: str | None = None,
-    column_map: dict[str, str],
-) -> ImportResultResponse:
-    """Import contacts from any CSV using a caller-supplied column mapping.
-
-    ``column_map`` maps CRM field → CSV header name, e.g.::
-
-        {"name": "Full Name", "email": "Work Email", "phone": "Mobile"}
-
-    Supported CRM fields: name, first_name, last_name, email, phone, account.
-    ``name`` is split on the first space into first_name / last_name.
-    If email already exists in the team → skip (duplicate).
-    """
-    raw = await file.read()
-    return await import_contacts_csv_mapped_content(
-        db,
-        filename=file.filename or "contacts.csv",
-        content=raw,
-        team_id=team_id,
-        actor_id=actor_id,
-        column_map=column_map,
-    )
-
-
-async def import_contacts_csv_mapped_content(
-    db: AsyncSession,
-    *,
-    filename: str,
-    content: bytes,
-    team_id: UUID,
-    actor_id: str | None = None,
-    column_map: dict[str, str],
-) -> ImportResultResponse:
-    """Import contacts with flexible column mapping from raw bytes."""
-    try:
-        text = content.decode("utf-8-sig")
-    except UnicodeDecodeError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="CSV file must be UTF-8 encoded.",
-        ) from exc
-
-    reader = csv.DictReader(io.StringIO(text))
-    if not reader.fieldnames:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="CSV file is missing headers.",
-        )
-
-    await log_audit(
-        db,
-        action="import.started",
-        entity_type="contacts",
-        actor_type="user",
-        team_id=team_id,
-        actor_id=actor_id,
-        metadata={"filename": filename or "contacts.csv", "mapped": True},
-    )
-    await db.commit()
-
-    # Pre-load existing emails for duplicate detection
-    existing_emails: set[str] = await _load_existing_values(db, Contact, "email", team_id=team_id)
-    seen_emails = set(existing_emails)
-
-    # Reverse map: csv_header → crm_field
-    header_to_field: dict[str, str] = {v: k for k, v in column_map.items() if v}
-
-    created = 0
-    skipped = 0
-    errors: list[ImportRowError] = []
-
-    for row_idx, row in enumerate(reader, start=2):
-        # Apply mapping: build a crm-field keyed dict
-        mapped: dict[str, str] = {}
-        for csv_col, crm_field in header_to_field.items():
-            mapped[crm_field] = (row.get(csv_col) or "").strip()
-
-        # Split "name" → first_name / last_name
-        if "name" in mapped and mapped["name"]:
-            parts = mapped["name"].split(" ", 1)
-            mapped.setdefault("first_name", parts[0])
-            mapped.setdefault("last_name", parts[1] if len(parts) > 1 else "")
-
-        # Email is the duplicate key
-        email = mapped.get("email", "").strip().lower()
-        if email and email in seen_emails:
-            skipped += 1
-            errors.append(
-                ImportRowError(
-                    row_number=row_idx,
-                    message="Duplicate email — skipped.",
-                    row=dict(row),
-                )
-            )
-            continue
-
-        try:
-            contact = Contact(
-                team_id=team_id,
-                first_name=mapped.get("first_name") or "Unknown",
-                last_name=mapped.get("last_name") or "",
-                email=mapped.get("email") or None,
-                phone=mapped.get("phone") or None,
-                consent_email=True,
-                consent_sms=False,
-            )
-            db.add(contact)
-            await db.flush()
-            await db.commit()
-            created += 1
-            if email:
-                seen_emails.add(email)
-        except Exception as exc:
-            await db.rollback()
-            errors.append(
-                ImportRowError(row_number=row_idx, message=str(exc), row=dict(row))
-            )
-
-    result = ImportResultResponse(
-        entity="contacts",
-        created=created,
-        skipped=skipped,
-        failed=len(errors) - skipped,
-        errors=errors,
-    )
-    await log_audit(
-        db,
-        action="import.completed",
-        entity_type="contacts",
-        actor_type="user",
-        team_id=team_id,
-        actor_id=actor_id,
-        metadata={"created": created, "skipped": skipped, "failed": result.failed},
-    )
-    await db.commit()
-    return result
+def _unescape(value: str) -> str:
+    """Undo ``_escape`` when an exported file is imported again."""
+    return value[1:] if re.match(r"'[=+\-@]", value) else value

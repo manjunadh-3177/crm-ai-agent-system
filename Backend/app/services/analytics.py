@@ -1,17 +1,23 @@
-"""Team-scoped forecasting and pipeline analytics helpers."""
+"""Pipeline metrics and reports, computed in SQL.
+
+Amounts are added up as entered: there is no currency conversion.
+"""
 
 from __future__ import annotations
 
-from collections import defaultdict
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
+from typing import Any, Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from fastapi import HTTPException, status
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models import AuditLog, Contact, Deal, Meeting, Task
+from app.ai.agents.deal_coach import STALLED_DAYS
+from app.models import Contact, Deal, DealStage, Meeting, Task, Team
 from app.schemas.ai import (
     ForecastDealItem,
     ForecastMetricsResponse,
@@ -24,356 +30,258 @@ from app.schemas.crm import (
     ReportsPipelineStageRead,
     ReportsSummaryRead,
 )
-from app.services.seeding import DEFAULT_STAGES, seed_pipeline_data_if_empty
+from app.services.scheduling import load_timezone
 
-STALL_THRESHOLD_DAYS = 14
-TOP_OPEN_DEALS_LIMIT = 5
+ReportPeriod = Literal["today", "last_7_days", "last_30_days", "this_month", "last_quarter", "this_year", "custom"]
 
-
-def _normalize_stage_name(value: str | None) -> str:
-    return (value or "").strip().lower()
+TOP_DEALS_LIMIT = 5
+_ZERO = Decimal("0.00")
 
 
-def _to_float(value: Decimal | None) -> float:
-    return float(value) if value is not None else 0.0
+# --- Forecast metrics ---------------------------------------------------------
 
 
-def _sum_decimal(values: list[Decimal | None]) -> Decimal:
-    total = Decimal("0")
-    for value in values:
-        if value is not None:
-            total += value
-    return total
-
-
-def _get_period_bounds(period: str, *, start_date: date | None = None, end_date: date | None = None) -> tuple[datetime, datetime]:
-    now = datetime.now(UTC)
-    today = now.date()
-    if period == "custom" and start_date and end_date:
-        return (
-            datetime.combine(start_date, datetime.min.time(), tzinfo=UTC),
-            datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=UTC),
-        )
-    if period == "today":
-        start = datetime.combine(today, datetime.min.time(), tzinfo=UTC)
-        return start, start + timedelta(days=1)
-    if period == "last_7_days":
-        return now - timedelta(days=7), now
-    if period == "last_30_days":
-        return now - timedelta(days=30), now
-    if period == "last_quarter":
-        current_quarter = (now.month - 1) // 3
-        if current_quarter == 0:
-            start = datetime(now.year - 1, 10, 1, tzinfo=UTC)
-            end = datetime(now.year, 1, 1, tzinfo=UTC)
-        else:
-            start_month = ((current_quarter - 1) * 3) + 1
-            start = datetime(now.year, start_month, 1, tzinfo=UTC)
-            end = datetime(now.year, start_month + 3, 1, tzinfo=UTC)
-        return start, end
-    if period == "this_year":
-        return datetime(now.year, 1, 1, tzinfo=UTC), datetime(now.year + 1, 1, 1, tzinfo=UTC)
-
-    month_start = datetime(now.year, now.month, 1, tzinfo=UTC)
-    if now.month == 12:
-        next_month = datetime(now.year + 1, 1, 1, tzinfo=UTC)
-    else:
-        next_month = datetime(now.year, now.month + 1, 1, tzinfo=UTC)
-    return month_start, next_month
-
-
-async def compute_team_pipeline_metrics(
-    db: AsyncSession,
-    *,
-    team_id: UUID,
-) -> ForecastMetricsResponse:
-    """Compute deterministic forecasting metrics for a team."""
-    deals_result = await db.execute(
-        select(Deal)
-        .options(selectinload(Deal.stage), selectinload(Deal.owner))
-        .where(Deal.team_id == team_id)
-        .order_by(Deal.created_at.desc())
-    )
-    deals = list(deals_result.scalars().all())
-
-    stage_change_logs_result = await db.execute(
-        select(AuditLog)
-        .where(
-            AuditLog.team_id == team_id,
-            AuditLog.action == "deal.stage_changed",
-            AuditLog.entity_type == "deal",
-        )
-        .order_by(AuditLog.created_at.desc())
-    )
-    stage_change_logs = list(stage_change_logs_result.scalars().all())
-
-    latest_stage_change_by_deal: dict[str, datetime] = {}
-    for log in stage_change_logs:
-        if log.entity_id and log.entity_id not in latest_stage_change_by_deal:
-            latest_stage_change_by_deal[log.entity_id] = log.created_at
-
-    open_deals = [deal for deal in deals if not (deal.stage and deal.stage.is_closed)]
-    now = datetime.now(UTC)
-    today = date.today()
+async def compute_team_pipeline_metrics(db: AsyncSession, *, team_id: UUID) -> ForecastMetricsResponse:
+    """Return the numbers behind the forecast."""
+    timezone = await _team_timezone(db, team_id)
+    today = datetime.now(timezone).date()
     month_start = today.replace(day=1)
-    next_month_start = date(today.year + (1 if today.month == 12 else 0), 1 if today.month == 12 else today.month + 1, 1)
+    next_month = _add_months(month_start, 1)
 
-    deals_by_stage_counts: defaultdict[str, int] = defaultdict(int)
-    for deal in deals:
-        stage_name = deal.stage.name if deal.stage else "Unknown"
-        deals_by_stage_counts[stage_name] += 1
-
-    deals_by_stage = [
-        ForecastStageMetric(stage=stage_name, count=count)
-        for stage_name, count in sorted(deals_by_stage_counts.items(), key=lambda item: item[0])
-    ]
-
-    total_pipeline_value = round(sum(_to_float(deal.amount) for deal in open_deals), 2)
-    weighted_pipeline_value = round(
-        sum(_to_float(deal.amount) * ((deal.probability or 0) / 100) for deal in open_deals),
-        2,
+    weighted = Deal.amount * func.coalesce(Deal.probability, 0) / Decimal(100)
+    closes_this_month = (Deal.expected_close_date >= month_start) & (Deal.expected_close_date < next_month)
+    stages = (
+        await db.execute(
+            select(
+                DealStage.name,
+                DealStage.is_closed,
+                func.count(Deal.id).label("deal_count"),
+                func.count(Deal.amount).label("priced_count"),
+                func.coalesce(func.sum(Deal.amount), _ZERO).label("value"),
+                func.coalesce(func.sum(weighted), _ZERO).label("weighted_value"),
+                func.coalesce(func.sum(weighted).filter(closes_this_month), _ZERO).label("closing_value"),
+            )
+            .select_from(DealStage)
+            .outerjoin(Deal, Deal.stage_id == DealStage.id)
+            .where(DealStage.team_id == team_id)
+            .group_by(DealStage.id)
+            .order_by(DealStage.position)
+        )
+    ).all()
+    open_stages = [stage for stage in stages if not stage.is_closed]
+    total = sum((stage.value for stage in open_stages), start=_ZERO)
+    priced_count = sum(stage.priced_count for stage in open_stages)
+    closed = await _closed_deals(
+        db, team_id, start=_midnight(month_start, timezone), end=_midnight(next_month, timezone)
     )
 
-    open_deals_with_amount = [deal for deal in open_deals if deal.amount is not None]
-    avg_deal_size = round(
-        sum(_to_float(deal.amount) for deal in open_deals_with_amount) / len(open_deals_with_amount),
-        2,
-    ) if open_deals_with_amount else 0.0
-
-    stalled_cutoff = now - timedelta(days=STALL_THRESHOLD_DAYS)
-    stalled_deals: list[ForecastDealItem] = []
-    for deal in open_deals:
-        last_moved_at = latest_stage_change_by_deal.get(str(deal.id), deal.updated_at)
-        if last_moved_at < stalled_cutoff:
-            stalled_days = max((now - last_moved_at).days, STALL_THRESHOLD_DAYS)
-            stalled_deals.append(_to_deal_item(deal, last_activity_at=last_moved_at, stalled_days=stalled_days))
-
-    stalled_deals.sort(key=lambda item: ((item.stalled_days or 0), item.amount or 0), reverse=True)
-
-    won_deals = [
-        deal
-        for deal in deals
-        if deal.stage and deal.stage.is_closed and deal.stage.name.lower() == "won" and month_start <= deal.updated_at.date() < next_month_start
-    ]
-    lost_deals = [
-        deal
-        for deal in deals
-        if deal.stage and deal.stage.is_closed and deal.stage.name.lower() == "lost" and month_start <= deal.updated_at.date() < next_month_start
-    ]
-
-    won_this_month = ForecastWinLossMetric(
-        count=len(won_deals),
-        total_value=round(sum(_to_float(deal.amount) for deal in won_deals), 2),
+    now = datetime.now(UTC)
+    stalled = await _open_deals(
+        db,
+        team_id,
+        Deal.last_activity_at < now - timedelta(days=STALLED_DAYS),
+        order_by=(Deal.last_activity_at,),
     )
-    lost_this_month = ForecastWinLossMetric(
-        count=len(lost_deals),
-        total_value=round(sum(_to_float(deal.amount) for deal in lost_deals), 2),
+    top = await _open_deals(
+        db, team_id, order_by=(Deal.amount.desc().nulls_last(), Deal.probability.desc().nulls_last())
     )
-
-    close_this_month_estimate = round(
-        sum(
-            _to_float(deal.amount) * ((deal.probability or 0) / 100)
-            for deal in open_deals
-            if deal.expected_close_date is not None and month_start <= deal.expected_close_date < next_month_start
-        ),
-        2,
-    )
-
-    ranked_open_deals = sorted(
-        open_deals,
-        key=lambda deal: (_to_float(deal.amount), deal.probability or 0),
-        reverse=True,
-    )[:TOP_OPEN_DEALS_LIMIT]
-    top_open_deals = [_to_deal_item(deal) for deal in ranked_open_deals]
-
     return ForecastMetricsResponse(
-        deals_by_stage=deals_by_stage,
-        total_pipeline_value=total_pipeline_value,
-        weighted_pipeline_value=weighted_pipeline_value,
-        avg_deal_size=avg_deal_size,
-        stalled_deals=stalled_deals[:TOP_OPEN_DEALS_LIMIT],
-        won_this_month=won_this_month,
-        lost_this_month=lost_this_month,
-        close_this_month_estimate=close_this_month_estimate,
-        top_open_deals=top_open_deals,
+        deals_by_stage=[ForecastStageMetric(stage=stage.name, count=stage.deal_count) for stage in stages],
+        total_pipeline_value=_money(total),
+        weighted_pipeline_value=_money(sum((stage.weighted_value for stage in open_stages), start=_ZERO)),
+        avg_deal_size=_money(total / priced_count) if priced_count else 0.0,
+        stalled_deals=[_deal_item(deal, stalled_days=(now - deal.last_activity_at).days) for deal in stalled],
+        won_this_month=_win_loss(closed, "won"),
+        lost_this_month=_win_loss(closed, "lost"),
+        close_this_month_estimate=_money(sum((stage.closing_value for stage in open_stages), start=_ZERO)),
+        top_open_deals=[_deal_item(deal) for deal in top],
     )
+
+
+async def _open_deals(db: AsyncSession, team_id: UUID, *conditions: Any, order_by: tuple[Any, ...]) -> list[Deal]:
+    result = await db.scalars(
+        select(Deal)
+        .join(DealStage, Deal.stage_id == DealStage.id)
+        .options(selectinload(Deal.stage), selectinload(Deal.owner))
+        .where(Deal.team_id == team_id, DealStage.is_closed.is_(False), *conditions)
+        .order_by(*order_by)
+        .limit(TOP_DEALS_LIMIT)
+    )
+    return list(result)
+
+
+def _deal_item(deal: Deal, *, stalled_days: int | None = None) -> ForecastDealItem:
+    return ForecastDealItem(
+        id=deal.id,
+        name=deal.name,
+        amount=_money(deal.amount) if deal.amount is not None else None,
+        currency=deal.currency,
+        probability=deal.probability,
+        stage=deal.stage.name,
+        owner=deal.owner.full_name if deal.owner else None,
+        expected_close_date=deal.expected_close_date,
+        last_activity_at=deal.last_activity_at,
+        stalled_days=stalled_days,
+    )
+
+
+# --- Reports ------------------------------------------------------------------
 
 
 async def get_reports_summary(
-    db: AsyncSession,
-    *,
-    team_id: UUID,
-    period: str = "this_month",
-    start_date: date | None = None,
-    end_date: date | None = None,
+    db: AsyncSession, *, team_id: UUID, period: ReportPeriod, start_date: date | None, end_date: date | None
 ) -> ReportsSummaryRead:
-    await seed_pipeline_data_if_empty(db, team_id, user_id=db.info.get("user_id"))
-    start_at, end_at = _get_period_bounds(period, start_date=start_date, end_date=end_date)
-    contacts_result = await db.execute(
-        select(Contact.id).where(Contact.team_id == team_id, Contact.created_at >= start_at, Contact.created_at < end_at)
-    )
-    deals_result = await db.execute(
-        select(Deal)
-        .options(selectinload(Deal.stage))
-        .where(Deal.team_id == team_id, Deal.updated_at >= start_at, Deal.updated_at < end_at)
-    )
-    tasks_result = await db.execute(
-        select(Task.id).where(Task.team_id == team_id, Task.status == "open", Task.updated_at >= start_at, Task.updated_at < end_at)
-    )
-    meetings_result = await db.execute(
-        select(Meeting.id).where(
+    """Return what changed in the period, plus what is open right now."""
+    start, end = await _period_bounds(db, team_id, period, start_date=start_date, end_date=end_date)
+    open_deals = (
+        await db.execute(
+            select(func.count(Deal.id).label("deal_count"), func.coalesce(func.sum(Deal.amount), _ZERO).label("value"))
+            .select_from(Deal)
+            .join(DealStage, Deal.stage_id == DealStage.id)
+            .where(Deal.team_id == team_id, DealStage.is_closed.is_(False))
+        )
+    ).one()
+    closed = await _closed_deals(db, team_id, start=start, end=end)
+    return ReportsSummaryRead(
+        new_contacts=await _count(
+            db, Contact, Contact.team_id == team_id, Contact.created_at >= start, Contact.created_at < end
+        ),
+        open_deals=open_deals.deal_count,
+        won_deals=closed.get("won", (0, _ZERO))[0],
+        lost_deals=closed.get("lost", (0, _ZERO))[0],
+        tasks_pending=await _count(db, Task, Task.team_id == team_id, Task.status == "open"),
+        meetings_upcoming=await _count(
+            db,
+            Meeting,
             Meeting.team_id == team_id,
             Meeting.status == "scheduled",
             Meeting.starts_at >= datetime.now(UTC),
-            Meeting.starts_at < end_at,
-        )
-    )
-
-    deals = list(deals_result.scalars().all())
-    open_deals = [deal for deal in deals if not (deal.stage and deal.stage.is_closed)]
-    won_deals = [deal for deal in deals if deal.stage and deal.stage.name.lower() == "won"]
-    lost_deals = [deal for deal in deals if deal.stage and deal.stage.name.lower() == "lost"]
-
-    return ReportsSummaryRead(
-        total_contacts=len(list(contacts_result.scalars().all())),
-        open_deals=len(open_deals),
-        won_deals=len(won_deals),
-        lost_deals=len(lost_deals),
-        tasks_pending=len(list(tasks_result.scalars().all())),
-        meetings_upcoming=len(list(meetings_result.scalars().all())),
-        pipeline_value=_sum_decimal([deal.amount for deal in open_deals]),
+        ),
+        pipeline_value=open_deals.value,
     )
 
 
 async def get_reports_pipeline(
-    db: AsyncSession,
-    *,
-    team_id: UUID,
-    period: str = "this_month",
-    start_date: date | None = None,
-    end_date: date | None = None,
+    db: AsyncSession, *, team_id: UUID, period: ReportPeriod, start_date: date | None, end_date: date | None
 ) -> ReportsPipelineRead:
-    await seed_pipeline_data_if_empty(db, team_id, user_id=db.info.get("user_id"))
-    start_at, end_at = _get_period_bounds(period, start_date=start_date, end_date=end_date)
-    deals_result = await db.execute(
-        select(Deal)
-        .options(selectinload(Deal.stage))
-        .where(Deal.team_id == team_id, Deal.updated_at >= start_at, Deal.updated_at < end_at)
-        .order_by(Deal.created_at.desc())
-    )
-    deals = list(deals_result.scalars().all())
-    stage_map: defaultdict[str, list[Deal]] = defaultdict(list)
-    for deal in deals:
-        stage_key = _normalize_stage_name(deal.stage.name if deal.stage else None)
-        if stage_key:
-            stage_map[stage_key].append(deal)
-
-    rows = [
-        ReportsPipelineStageRead(
-            stage=name,
-            count=len(stage_map.get(_normalize_stage_name(name), [])),
-            total_value=_sum_decimal([deal.amount for deal in stage_map.get(_normalize_stage_name(name), [])]),
+    """Return open stages as they stand now, and closed stages for the period."""
+    start, end = await _period_bounds(db, team_id, period, start_date=start_date, end_date=end_date)
+    in_report = DealStage.is_closed.is_(False) | ((Deal.closed_at >= start) & (Deal.closed_at < end))
+    rows = await db.execute(
+        select(
+            DealStage.name,
+            func.count(Deal.id).filter(in_report).label("deal_count"),
+            func.coalesce(func.sum(Deal.amount).filter(in_report), _ZERO).label("value"),
         )
-        for name, _ in DEFAULT_STAGES
-    ]
-    return ReportsPipelineRead(deals_by_stage=rows, stages=rows)
+        .select_from(DealStage)
+        .outerjoin(Deal, Deal.stage_id == DealStage.id)
+        .where(DealStage.team_id == team_id)
+        .group_by(DealStage.id)
+        .order_by(DealStage.position)
+    )
+    return ReportsPipelineRead(
+        stages=[ReportsPipelineStageRead(stage=row.name, count=row.deal_count, total_value=row.value) for row in rows]
+    )
 
 
 async def get_reports_performance(
-    db: AsyncSession,
-    *,
-    team_id: UUID,
-    period: str = "this_month",
-    start_date: date | None = None,
-    end_date: date | None = None,
+    db: AsyncSession, *, team_id: UUID, period: ReportPeriod, start_date: date | None, end_date: date | None
 ) -> ReportsPerformanceRead:
-    start_at, end_at = _get_period_bounds(period, start_date=start_date, end_date=end_date)
-    deals_result = await db.execute(
-        select(Deal)
-        .options(selectinload(Deal.stage))
-        .where(Deal.team_id == team_id, Deal.updated_at >= start_at, Deal.updated_at < end_at)
-    )
-    meetings_result = await db.execute(
-        select(Meeting.id).where(
-            Meeting.team_id == team_id,
-            Meeting.status == "completed",
-            Meeting.updated_at >= start_at,
-            Meeting.updated_at < end_at,
-        )
-    )
-    tasks_result = await db.execute(
-        select(Task.id).where(
-            Task.team_id == team_id,
-            Task.status == "done",
-            Task.updated_at >= start_at,
-            Task.updated_at < end_at,
-        )
-    )
-
-    deals = list(deals_result.scalars().all())
-    closed_deals = [deal for deal in deals if deal.stage and deal.stage.is_closed]
-    won_deals = [deal for deal in closed_deals if deal.stage and deal.stage.name.lower() == "won"]
-
+    """Return work finished in the period."""
+    start, end = await _period_bounds(db, team_id, period, start_date=start_date, end_date=end_date)
+    closed = await _closed_deals(db, team_id, start=start, end=end)
     return ReportsPerformanceRead(
         period=period,
-        closed_deals=len(closed_deals),
-        won_revenue=_sum_decimal([deal.amount for deal in won_deals]),
-        meetings_completed=len(list(meetings_result.scalars().all())),
-        tasks_completed=len(list(tasks_result.scalars().all())),
+        closed_deals=sum(count for count, _ in closed.values()),
+        won_revenue=closed.get("won", (0, _ZERO))[1],
+        meetings_completed=await _count(
+            db,
+            Meeting,
+            Meeting.team_id == team_id,
+            Meeting.status == "completed",
+            Meeting.updated_at >= start,
+            Meeting.updated_at < end,
+        ),
+        tasks_completed=await _count(
+            db, Task, Task.team_id == team_id, Task.status == "done", Task.updated_at >= start, Task.updated_at < end
+        ),
     )
 
 
-async def list_recent_team_activity(
-    db: AsyncSession,
-    *,
-    team_id: UUID,
-    limit: int = 8,
-) -> list[dict[str, str]]:
-    """Return recent forecast-relevant activity in compact form."""
-    result = await db.execute(
-        select(AuditLog)
-        .where(
-            AuditLog.team_id == team_id,
-            AuditLog.action.in_(
-                [
-                    "deal.created",
-                    "deal.stage_changed",
-                    "approval.created",
-                    "approval.approved",
-                    "approval.rejected",
-                    "email.executed",
-                ]
-            ),
+# --- Shared -------------------------------------------------------------------
+
+
+async def _closed_deals(
+    db: AsyncSession, team_id: UUID, *, start: datetime, end: datetime
+) -> dict[str, tuple[int, Decimal]]:
+    """Return (count, value) per closed stage, keyed by lowercase stage name."""
+    rows = await db.execute(
+        select(
+            DealStage.name,
+            func.count(Deal.id).label("deal_count"),
+            func.coalesce(func.sum(Deal.amount), _ZERO).label("value"),
         )
-        .order_by(AuditLog.created_at.desc())
-        .limit(limit)
+        .select_from(Deal)
+        .join(DealStage, Deal.stage_id == DealStage.id)
+        .where(Deal.team_id == team_id, DealStage.is_closed.is_(True), Deal.closed_at >= start, Deal.closed_at < end)
+        .group_by(DealStage.id)
     )
-    logs = list(result.scalars().all())
-    return [
-        {
-            "action": log.action,
-            "entity_id": log.entity_id or "",
-            "created_at": log.created_at.isoformat(),
-        }
-        for log in logs
-    ]
+    return {row.name.lower(): (row.deal_count, row.value) for row in rows}
 
 
-def _to_deal_item(
-    deal: Deal,
-    *,
-    last_activity_at: datetime | None = None,
-    stalled_days: int | None = None,
-) -> ForecastDealItem:
-    return ForecastDealItem(
-        id=deal.id,
-        name=deal.name,
-        amount=round(_to_float(deal.amount), 2) if deal.amount is not None else None,
-        currency=deal.currency,
-        probability=deal.probability,
-        stage=deal.stage.name if deal.stage else "Unknown",
-        owner=deal.owner.full_name if deal.owner else None,
-        expected_close_date=deal.expected_close_date,
-        last_activity_at=last_activity_at,
-        stalled_days=stalled_days,
-    )
+async def _count(db: AsyncSession, model: type[Any], *conditions: Any) -> int:
+    return await db.scalar(select(func.count()).select_from(model).where(*conditions)) or 0
+
+
+async def _team_timezone(db: AsyncSession, team_id: UUID) -> ZoneInfo:
+    return load_timezone((await db.get_one(Team, team_id)).timezone)
+
+
+async def _period_bounds(
+    db: AsyncSession, team_id: UUID, period: ReportPeriod, *, start_date: date | None, end_date: date | None
+) -> tuple[datetime, datetime]:
+    """Return [start, end) in the team's timezone."""
+    timezone = await _team_timezone(db, team_id)
+    if period == "custom":
+        if start_date is None or end_date is None or start_date > end_date:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="Choose a start date and a later end date."
+            )
+        first, last = start_date, end_date
+    else:
+        first, last = period_dates(period, today=datetime.now(timezone).date())
+    return _midnight(first, timezone), _midnight(last + timedelta(days=1), timezone)
+
+
+def period_dates(period: ReportPeriod, *, today: date) -> tuple[date, date]:
+    """Return the first and last day of a named period."""
+    if period == "today":
+        return today, today
+    if period == "last_7_days":
+        return today - timedelta(days=6), today
+    if period == "last_30_days":
+        return today - timedelta(days=29), today
+    if period == "this_year":
+        return today.replace(month=1, day=1), today
+    if period == "last_quarter":
+        this_quarter = date(today.year, 3 * ((today.month - 1) // 3) + 1, 1)
+        return _add_months(this_quarter, -3), this_quarter - timedelta(days=1)
+    return today.replace(day=1), today
+
+
+def _add_months(first_of_month: date, months: int) -> date:
+    years, month_index = divmod(first_of_month.month - 1 + months, 12)
+    return date(first_of_month.year + years, month_index + 1, 1)
+
+
+def _midnight(day: date, timezone: ZoneInfo) -> datetime:
+    return datetime.combine(day, time.min, tzinfo=timezone)
+
+
+def _win_loss(closed: dict[str, tuple[int, Decimal]], outcome: str) -> ForecastWinLossMetric:
+    count, value = closed.get(outcome, (0, _ZERO))
+    return ForecastWinLossMetric(count=count, total_value=_money(value))
+
+
+def _money(value: Decimal) -> float:
+    return round(float(value), 2)

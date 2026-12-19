@@ -1,61 +1,78 @@
-import type { PageProps } from "../types/appState";
-import { getActivityColor, getActivityIcon, getRelativeTime } from "../lib/formatters";
+import { Async, Badge, Button, Card, Empty, Page } from '../components/ui'
+import { api } from '../lib/api'
+import { formatRelative } from '../lib/format'
+import { useAction, useQuery } from '../lib/query'
+import { navigate, recordPath } from '../lib/router'
+import type { Notification } from '../lib/types'
 
-export function NotificationsPage(props: PageProps) {
-  const { data, loading, onMarkNotificationRead, onMarkAllNotificationsRead } = props;
+export default function NotificationsPage() {
+  const notifications = useQuery<Notification[]>('/notifications?limit=100')
+  const { busy, run } = useAction()
+
+  function open(item: Notification, path: string) {
+    if (!item.is_read) void run(() => api.post(`/notifications/${item.id}/read`))
+    navigate(path)
+  }
 
   return (
-    <section className="stack">
-      <div className="panel-card">
-        <div className="form-header bulk-toolbar">
-          <div>
-            <h3>🔔 Notification Center</h3>
-            <p className="subtle-text">Alerts and tasks requiring your attention.</p>
-          </div>
-          <button
-            className="text-button"
-            onClick={() => void onMarkAllNotificationsRead()}
-            disabled={loading || data.notifications.filter(n => !n.is_read).length === 0}
-          >
-            ✓ Mark all as read
-          </button>
-        </div>
-        <div className="agent-activity-list" style={{ marginTop: "16px" }}>
-          {loading ? (
-            <p className="modal-copy">Loading notifications...</p>
-          ) : data.notifications.length === 0 ? (
-            <p className="modal-copy">You're all caught up! No notifications yet.</p>
-          ) : (
-            data.notifications.map((n) => (
-              <div
-                key={n.id}
-                className="agent-activity-item"
-                style={{
-                  borderLeft: n.is_read ? "4px solid #cbd5e1" : `4px solid ${getActivityColor(n.type)}`,
-                  opacity: n.is_read ? 0.7 : 1,
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                }}
-              >
-                <div>
-                  <div className="meeting-row-header">
-                    <strong>{getActivityIcon(n.type)} {n.title}</strong>
-                    {!n.is_read && <span className="status-pill open" style={{ padding: "2px 6px", fontSize: "10px" }}>New</span>}
-                  </div>
-                  <span style={{ display: "block", margin: "4px 0" }}>{n.message}</span>
-                  <small className="subtle-text">{getRelativeTime(n.created_at)}</small>
-                </div>
-                {!n.is_read && (
-                  <button className="text-button" onClick={() => void onMarkNotificationRead(n.id)}>
-                    Mark read
-                  </button>
-                )}
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-    </section>
-  );
+    <Page
+      actions={
+        notifications.data?.some((item) => !item.is_read) && (
+          <Button disabled={busy} onClick={() => void run(() => api.post('/notifications/read-all'))}>
+            Mark all as read
+          </Button>
+        )
+      }
+      title="Notifications"
+    >
+      <Card>
+        <Async query={notifications}>
+          {(items) =>
+            items.length === 0 ? (
+              <Empty>You are all caught up.</Empty>
+            ) : (
+              <ul className="list">
+                {items.map((item) => {
+                  const path = recordPath(item.entity_type, item.entity_id)
+                  return (
+                    <li className="row" key={item.id}>
+                      <span>
+                        <strong>{item.title}</strong> {!item.is_read && <Badge tone="accent">New</Badge>}
+                        <span className="block">{item.message}</span>
+                        <small>{formatRelative(item.created_at)}</small>
+                      </span>
+                      <span className="actions">
+                        {path && (
+                          <Button onClick={() => open(item, path)} small>
+                            Open
+                          </Button>
+                        )}
+                        {!item.is_read && (
+                          <Button
+                            disabled={busy}
+                            onClick={() => void run(() => api.post(`/notifications/${item.id}/read`))}
+                            small
+                          >
+                            Mark as read
+                          </Button>
+                        )}
+                        <Button
+                          disabled={busy}
+                          onClick={() => void run(() => api.delete(`/notifications/${item.id}`))}
+                          small
+                          variant="quiet"
+                        >
+                          Delete
+                        </Button>
+                      </span>
+                    </li>
+                  )
+                })}
+              </ul>
+            )
+          }
+        </Async>
+      </Card>
+    </Page>
+  )
 }

@@ -3,7 +3,7 @@
 from uuid import UUID
 
 from sqlalchemy import Boolean, ForeignKey, String, Text
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import Uuid
 
 from app.core.db import Base
@@ -25,8 +25,7 @@ class Notification(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     user_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
 
     type: Mapped[str] = mapped_column(String(64), nullable=False)
-    # e.g. "approval.pending", "deal.stalled", "task.overdue", "email.failed",
-    #      "meeting.today", "nurture.suggested", "lead.hot"
+    # For example approval.pending, task.overdue, email.failed, lead.hot
 
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False)
@@ -36,5 +35,3 @@ class Notification(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     entity_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     is_read: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-
-    team: Mapped["Team"] = relationship("Team")

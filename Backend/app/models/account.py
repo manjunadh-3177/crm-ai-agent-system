@@ -1,5 +1,8 @@
 """Account model."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import ForeignKey, String
@@ -8,6 +11,9 @@ from sqlalchemy.types import Uuid
 
 from app.core.db import Base
 from app.models.mixins import TimestampMixin, UUIDPrimaryKeyMixin
+
+if TYPE_CHECKING:
+    from app.models.deal import Deal
 
 
 class Account(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -19,11 +25,10 @@ class Account(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Uuid,
         ForeignKey("teams.id", ondelete="CASCADE"),
         nullable=False,
+        index=True,
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
     industry: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
-    team: Mapped["Team"] = relationship("Team", back_populates="accounts")
-    deals: Mapped[list["Deal"]] = relationship("Deal", back_populates="account")
-    documents: Mapped[list["Document"]] = relationship("Document")
+    deals: Mapped[list[Deal]] = relationship("Deal", back_populates="account", passive_deletes="all")

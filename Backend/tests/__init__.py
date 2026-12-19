@@ -1,1 +1,1 @@
-# Acufy CRM — Tests
+"""Test package."""

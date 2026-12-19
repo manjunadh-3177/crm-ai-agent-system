@@ -2,28 +2,23 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.ai.agents.deal_coach import assess_deal
 from app.events import emit_event
-from app.jobs import enqueue_background_job
-from app.models import (
-    Account,
-    Contact,
-    Deal,
-    DealContactRole,
-    DealLineItem,
-    DealStage,
-    Product,
-    Team,
-    User,
-)
+from app.jobs import dispatch_job
+from app.models import Contact, Deal, DealContactRole, DealLineItem, DealStage, Product
 from app.schemas.crm import (
+    BulkDealStageUpdateRequest,
+    BulkOperationResponse,
     DealContactRoleCreate,
     DealContactRoleUpdate,
     DealCreate,
@@ -33,13 +28,14 @@ from app.schemas.crm import (
     DealUpdate,
 )
 from app.services.audit import log_audit
-from app.services.seeding import seed_pipeline_data_if_empty
+from app.services.automations import run_trigger
+from app.services.lookups import require_in_team, require_links_in_team
 
 DECIMAL_ZERO = Decimal("0.00")
 
 
-def _detail_options():
-    return (
+def _detail_query() -> Select[Deal]:
+    return select(Deal).options(
         selectinload(Deal.stage),
         selectinload(Deal.owner),
         selectinload(Deal.contact),
@@ -51,38 +47,20 @@ def _detail_options():
 
 
 async def list_deals(db: AsyncSession, *, team_id: UUID) -> list[Deal]:
-    """Return all deals with relationships used by the UI."""
-    await seed_pipeline_data_if_empty(db, team_id, user_id=db.info.get("user_id"))
-    result = await db.execute(
-        select(Deal)
-        .options(*_detail_options())
-        .where(Deal.team_id == team_id)
-        .order_by(Deal.created_at)
+    """Return all deals with the related records the UI shows."""
+    result = await db.execute(_detail_query().where(Deal.team_id == team_id).order_by(Deal.created_at))
+    return list(result.scalars())
+
+
+async def get_deal_or_404(db: AsyncSession, deal_id: UUID, *, team_id: UUID) -> Deal:
+    """Return a deal with its related records, freshly loaded."""
+    deal = await db.scalar(
+        _detail_query()
+        .where(Deal.id == deal_id, Deal.team_id == team_id)
+        .execution_options(populate_existing=True)
     )
-    return list(result.scalars().all())
-
-
-async def get_deal_or_404(
-    db: AsyncSession,
-    deal_id: UUID,
-    *,
-    team_id: UUID,
-    include_detail: bool = False,
-) -> Deal:
-    """Return a deal or raise 404."""
-    query = select(Deal).where(Deal.id == deal_id, Deal.team_id == team_id)
-    if include_detail:
-        query = query.options(*_detail_options())
-    else:
-        query = query.options(selectinload(Deal.stage), selectinload(Deal.owner))
-
-    result = await db.execute(query)
-    deal = result.scalar_one_or_none()
     if deal is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Deal not found.",
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Deal not found.")
     return deal
 
 
@@ -93,54 +71,28 @@ async def create_deal(
     team_id: UUID,
     actor_id: str | None = None,
 ) -> Deal:
-    """Create a deal after validating relationships."""
-    await _validate_deal_payload(db, payload, team_id=team_id)
-    deal = Deal(team_id=team_id, **payload.model_dump())
+    """Create a deal, then start automations and the deal workflow."""
+    stage = await require_in_team(db, DealStage, payload.stage_id, team_id=team_id)
+    await require_links_in_team(
+        db,
+        team_id=team_id,
+        contact_id=payload.contact_id,
+        account_id=payload.account_id,
+        user_id=payload.owner_user_id,
+    )
+    now = datetime.now(UTC)
+    deal = Deal(team_id=team_id, last_activity_at=now, **payload.model_dump())
+    if stage.is_closed:
+        _close(deal, stage, now)
     db.add(deal)
     await db.flush()
-    await log_audit(
-        db,
-        action="deal.created",
-        entity_type="deal",
-        entity_id=str(deal.id),
-        actor_type="user",
-        team_id=deal.team_id,
-        actor_id=actor_id,
-        metadata={"stage_id": str(deal.stage_id)},
-    )
+    await _audit(db, deal, "deal.created", actor_id=actor_id, stage=stage.name)
     await db.commit()
-    created_deal = await get_deal_or_404(db, deal.id, team_id=team_id, include_detail=True)
-    await emit_event(
-        "deal.created",
-        {
-            "deal_id": str(created_deal.id),
-            "team_id": str(created_deal.team_id),
-            "stage_id": str(created_deal.stage_id),
-            "contact_id": str(created_deal.contact_id) if created_deal.contact_id else None,
-            "account_id": str(created_deal.account_id) if created_deal.account_id else None,
-        },
-    )
-    from app.ai.graphs.crm_orchestration import DEAL_RESCUE_GRAPH, run_deal_rescue_graph
-    rescue_queue = await enqueue_background_job(
-        "crm_graph_job",
-        DEAL_RESCUE_GRAPH,
-        str(team_id),
-        actor_id,
-        deal_id=str(created_deal.id),
-        trigger="deal.created",
-    )
-    if not rescue_queue.get("queued"):
-        await run_deal_rescue_graph(
-            db,
-            team_id=team_id,
-            actor_id=actor_id,
-            deal_id=created_deal.id,
-            trigger="deal.created",
-        )
-    from app.services.automations import run_trigger
-    await run_trigger(db, "deal.created", {"id": str(created_deal.id), "amount": float(created_deal.amount) if created_deal.amount else 0.0, "stage": created_deal.stage.name if created_deal.stage else None, "contact_id": str(created_deal.contact_id) if created_deal.contact_id else None, "account_id": str(created_deal.account_id) if created_deal.account_id else None}, team_id)
 
-    return created_deal
+    await emit_event("deal.created", {"deal_id": str(deal.id), "team_id": str(team_id)})
+    await run_trigger(team_id, "deal.created", _trigger_payload(deal, stage))
+    await _start_workflow(deal, "deal.created", actor_id)
+    return await get_deal_or_404(db, deal.id, team_id=team_id)
 
 
 async def update_deal(
@@ -151,65 +103,44 @@ async def update_deal(
     team_id: UUID,
     actor_id: str | None = None,
 ) -> Deal:
-    """Patch a deal after validating relationships."""
-    deal = await db.get(Deal, deal_id)
-    if deal is None or deal.team_id != team_id:
+    """Change a deal. Moving it to another stage here has the same effects as ``update_deal_stage``."""
+    deal = await get_deal_or_404(db, deal_id, team_id=team_id)
+    changes = payload.model_dump(exclude_unset=True)
+    if changes.get("contact_id", deal.contact_id) is None and changes.get("account_id", deal.account_id) is None:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Deal not found.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Link the deal to a contact, an account, or both.",
         )
-
-    data = payload.model_dump(exclude_unset=True)
-    merged = {
-        "name": deal.name,
-        "amount": deal.amount,
-        "currency": deal.currency,
-        "probability": deal.probability,
-        "expected_close_date": deal.expected_close_date,
-        "owner_user_id": deal.owner_user_id,
-        "stage_id": deal.stage_id,
-        "contact_id": deal.contact_id,
-        "account_id": deal.account_id,
-    }
-    merged.update(data)
-    await _validate_deal_payload(db, DealCreate(**merged), team_id=team_id)
-
-    for field, value in data.items():
+    if "currency" in changes and changes["currency"] != deal.currency and deal.line_items:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Remove the line items before changing the currency.",
+        )
+    await require_links_in_team(
+        db,
+        team_id=team_id,
+        contact_id=changes.get("contact_id"),
+        account_id=changes.get("account_id"),
+        user_id=changes.get("owner_user_id"),
+    )
+    new_stage_id = changes.pop("stage_id", deal.stage_id)
+    for field, value in changes.items():
         setattr(deal, field, value)
+    if changes:
+        _touch(deal)
+        await _audit(db, deal, "deal.updated", actor_id=actor_id, updated_fields=sorted(changes))
 
-    if "amount" in data and deal.amount is not None:
-        deal.amount = Decimal(str(deal.amount)).quantize(Decimal("0.01"))
-
+    stage = None
+    if new_stage_id != deal.stage_id:
+        stage = await require_in_team(db, DealStage, new_stage_id, team_id=team_id)
+        await _move(db, deal, stage, actor_id=actor_id)
     await db.commit()
-    updated_deal = await get_deal_or_404(db, deal.id, team_id=team_id, include_detail=True)
-    await emit_event(
-        "deal.updated",
-        {
-            "deal_id": str(updated_deal.id),
-            "team_id": str(updated_deal.team_id),
-            "updated_fields": sorted(data.keys()),
-        },
-    )
-
-    from app.ai.graphs.crm_orchestration import DEAL_RESCUE_GRAPH, run_deal_rescue_graph
-    rescue_queue = await enqueue_background_job(
-        "crm_graph_job",
-        DEAL_RESCUE_GRAPH,
-        str(team_id),
-        actor_id,
-        deal_id=str(updated_deal.id),
-        trigger="deal.updated",
-    )
-    if not rescue_queue.get("queued"):
-        await run_deal_rescue_graph(
-            db,
-            team_id=team_id,
-            actor_id=actor_id,
-            deal_id=updated_deal.id,
-            trigger="deal.updated",
-        )
-
-    return updated_deal
+    if changes:
+        await emit_event("deal.updated", {"deal_id": str(deal.id), "team_id": str(team_id)})
+    if stage is not None:
+        await _announce_move(deal, stage)
+        await _start_workflow(deal, "deal.stage_changed", actor_id)
+    return await get_deal_or_404(db, deal.id, team_id=team_id)
 
 
 async def update_deal_stage(
@@ -220,96 +151,118 @@ async def update_deal_stage(
     team_id: UUID,
     actor_id: str | None = None,
 ) -> Deal:
-    """Update only the stage for a deal."""
-    deal = await db.get(Deal, deal_id)
-    if deal is None or deal.team_id != team_id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Deal not found.",
-        )
-
-    stage = await db.get(DealStage, payload.stage_id)
-    if stage is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Stage not found.",
-        )
-    if stage.team_id != deal.team_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Stage must belong to the same team as the deal.",
-        )
-
-    previous_stage_id = str(deal.stage_id)
-    deal.stage_id = payload.stage_id
-    await log_audit(
-        db,
-        action="deal.stage_changed",
-        entity_type="deal",
-        entity_id=str(deal.id),
-        actor_type="user",
-        team_id=deal.team_id,
-        actor_id=actor_id,
-        metadata={
-            "from_stage_id": previous_stage_id,
-            "to_stage_id": str(payload.stage_id),
-        },
+    """Move a deal to another stage."""
+    return await update_deal(
+        db, deal_id, DealUpdate(stage_id=payload.stage_id), team_id=team_id, actor_id=actor_id
     )
+
+
+async def bulk_update_deal_stage(
+    db: AsyncSession,
+    payload: BulkDealStageUpdateRequest,
+    *,
+    team_id: UUID,
+    actor_id: str | None = None,
+) -> BulkOperationResponse:
+    """Move many deals at once. Automations run, but no AI drafts are written for a bulk change."""
+    stage = await require_in_team(db, DealStage, payload.stage_id, team_id=team_id)
+    result = await db.execute(
+        select(Deal)
+        .options(selectinload(Deal.stage))
+        .where(Deal.team_id == team_id, Deal.id.in_(payload.ids), Deal.stage_id != stage.id)
+    )
+    deals = list(result.scalars())
+    for deal in deals:
+        await _move(db, deal, stage, actor_id=actor_id)
     await db.commit()
-    updated_deal = await get_deal_or_404(db, deal.id, team_id=team_id, include_detail=True)
+    for deal in deals:
+        await _announce_move(deal, stage)
+    return BulkOperationResponse(processed=len(deals), skipped=len(set(payload.ids)) - len(deals))
+
+
+async def delete_deal(db: AsyncSession, deal_id: UUID, *, team_id: UUID, actor_id: str | None = None) -> None:
+    """Delete a deal with its line items and stakeholders."""
+    deal = await get_deal_or_404(db, deal_id, team_id=team_id)
+    await _audit(db, deal, "deal.deleted", actor_id=actor_id, name=deal.name)
+    await db.delete(deal)
+    await db.commit()
+    await emit_event("deal.deleted", {"deal_id": str(deal_id), "team_id": str(team_id)})
+
+
+async def _move(db: AsyncSession, deal: Deal, stage: DealStage, *, actor_id: str | None) -> None:
+    previous = deal.stage.name
+    now = datetime.now(UTC)
+    deal.stage_id = stage.id
+    deal.last_activity_at = now
+    if stage.is_closed:
+        _close(deal, stage, now)
+    else:
+        if deal.closed_at is not None:
+            deal.probability = None  # 0% or 100% no longer applies to a reopened deal.
+        deal.closed_at = None
+        _touch(deal)
+    await _audit(db, deal, "deal.stage_changed", actor_id=actor_id, from_stage=previous, to_stage=stage.name)
+
+
+def _close(deal: Deal, stage: DealStage, now: datetime) -> None:
+    deal.closed_at = now
+    deal.probability = 100 if stage.name.lower() == "won" else 0
+    deal.deal_health = "healthy"
+    deal.deal_reason = f"Closed: {stage.name}."
+
+
+def _touch(deal: Deal) -> None:
+    """A person worked on the deal, so it is active and its health may have changed."""
+    deal.last_activity_at = datetime.now(UTC)
+    if deal.closed_at is None:
+        assessment = assess_deal(deal)
+        deal.deal_health = assessment.health
+        deal.deal_reason = assessment.reason
+
+
+async def _announce_move(deal: Deal, stage: DealStage) -> None:
     await emit_event(
         "deal.stage_changed",
-        {
-            "deal_id": str(updated_deal.id),
-            "team_id": str(updated_deal.team_id),
-            "from_stage_id": previous_stage_id,
-            "to_stage_id": str(updated_deal.stage_id),
-        },
+        {"deal_id": str(deal.id), "team_id": str(deal.team_id), "to_stage_id": str(stage.id)},
     )
-    from app.services.automations import run_trigger
-    await run_trigger(db, "deal.stage_changed", {"id": str(updated_deal.id), "amount": float(updated_deal.amount) if updated_deal.amount else 0.0, "stage": updated_deal.stage.name if updated_deal.stage else None, "contact_id": str(updated_deal.contact_id) if updated_deal.contact_id else None, "account_id": str(updated_deal.account_id) if updated_deal.account_id else None}, team_id)
+    await run_trigger(deal.team_id, "deal.stage_changed", _trigger_payload(deal, stage))
 
-    from app.ai.graphs.crm_orchestration import (
-        DEAL_RESCUE_GRAPH,
-        PROPOSAL_GRAPH,
-        run_deal_rescue_graph,
-        run_proposal_graph,
-    )
-    rescue_queue = await enqueue_background_job(
-        "crm_graph_job",
-        DEAL_RESCUE_GRAPH,
-        str(team_id),
-        actor_id,
-        deal_id=str(updated_deal.id),
-        trigger="deal.stage_changed",
-    )
-    if not rescue_queue.get("queued"):
-        await run_deal_rescue_graph(
-            db,
-            team_id=team_id,
-            actor_id=actor_id,
-            deal_id=updated_deal.id,
-            trigger="deal.stage_changed",
-        )
-    if updated_deal.stage and updated_deal.stage.name.strip().lower() == "proposal":
-        proposal_queue = await enqueue_background_job(
-            "crm_graph_job",
-            PROPOSAL_GRAPH,
-            str(team_id),
-            actor_id,
-            deal_id=str(updated_deal.id),
-            trigger="deal.stage_changed",
-        )
-        if not proposal_queue.get("queued"):
-            await run_proposal_graph(
-                db,
-                deal_id=updated_deal.id,
-                team_id=team_id,
-                actor_id=actor_id,
-                trigger="deal.stage_changed",
-            )
 
-    return updated_deal
+async def _start_workflow(deal: Deal, trigger: str, actor_id: str | None) -> None:
+    await dispatch_job(
+        "workflow_job",
+        team_id=str(deal.team_id),
+        workflow="deal_progress",
+        trigger=trigger,
+        entity_id=str(deal.id),
+        actor_id=actor_id,
+    )
+
+
+def _trigger_payload(deal: Deal, stage: DealStage) -> dict[str, Any]:
+    return {
+        "id": str(deal.id),
+        "amount": float(deal.amount or 0),
+        "stage": stage.name,
+        "deal_health": deal.deal_health,
+        "contact_id": str(deal.contact_id) if deal.contact_id else None,
+        "account_id": str(deal.account_id) if deal.account_id else None,
+    }
+
+
+async def _audit(
+    db: AsyncSession, deal: Deal, action: str, *, actor_id: str | None = None, **metadata: Any
+) -> None:
+    await log_audit(
+        db,
+        action=action,
+        entity_type="deal",
+        entity_id=str(deal.id),
+        actor_type="system" if actor_id == "automation" else "user",
+        actor_id=actor_id,
+        team_id=deal.team_id,
+        metadata=metadata,
+    )
 
 
 async def add_deal_line_item(
@@ -321,11 +274,8 @@ async def add_deal_line_item(
     actor_id: str | None = None,
 ) -> Deal:
     """Attach a product to a deal."""
-    deal = await get_deal_or_404(db, deal_id, team_id=team_id, include_detail=True)
-    product = await db.get(Product, payload.product_id)
-    if product is None or product.team_id != team_id:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found.")
-
+    deal = await get_deal_or_404(db, deal_id, team_id=team_id)
+    product = await require_in_team(db, Product, payload.product_id, team_id=team_id)
     unit_price = payload.unit_price if payload.unit_price is not None else product.price
     currency = product.currency
     if currency != deal.currency:
@@ -344,10 +294,10 @@ async def add_deal_line_item(
         currency=currency,
     )
     previous_sum = _current_line_item_sum(deal.line_items)
-    db.add(line_item)
-    await db.flush()
     deal.line_items.append(line_item)
-    await _recalculate_deal_amount(deal, previous_sum=previous_sum)
+    await db.flush()
+    _recalculate_deal_amount(deal, previous_sum=previous_sum)
+    _touch(deal)
     await log_audit(
         db,
         action="deal.line_item.created",
@@ -365,7 +315,7 @@ async def add_deal_line_item(
         },
     )
     await db.commit()
-    return await get_deal_or_404(db, deal.id, team_id=team_id, include_detail=True)
+    return await get_deal_or_404(db, deal.id, team_id=team_id)
 
 
 async def update_deal_line_item(
@@ -378,7 +328,7 @@ async def update_deal_line_item(
     actor_id: str | None = None,
 ) -> Deal:
     """Update quantity or price on a deal line item."""
-    deal = await get_deal_or_404(db, deal_id, team_id=team_id, include_detail=True)
+    deal = await get_deal_or_404(db, deal_id, team_id=team_id)
     line_item = next((item for item in deal.line_items if item.id == line_item_id), None)
     if line_item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Line item not found.")
@@ -390,7 +340,8 @@ async def update_deal_line_item(
     if "unit_price" in data and data["unit_price"] is not None:
         line_item.unit_price = _quantize(data["unit_price"])
     line_item.subtotal = _quantize(line_item.quantity * line_item.unit_price)
-    await _recalculate_deal_amount(deal, previous_sum=previous_sum)
+    _recalculate_deal_amount(deal, previous_sum=previous_sum)
+    _touch(deal)
     await log_audit(
         db,
         action="deal.line_item.updated",
@@ -406,7 +357,7 @@ async def update_deal_line_item(
         },
     )
     await db.commit()
-    return await get_deal_or_404(db, deal.id, team_id=team_id, include_detail=True)
+    return await get_deal_or_404(db, deal.id, team_id=team_id)
 
 
 async def remove_deal_line_item(
@@ -418,7 +369,7 @@ async def remove_deal_line_item(
     actor_id: str | None = None,
 ) -> Deal:
     """Remove a product from a deal."""
-    deal = await get_deal_or_404(db, deal_id, team_id=team_id, include_detail=True)
+    deal = await get_deal_or_404(db, deal_id, team_id=team_id)
     line_item = next((item for item in deal.line_items if item.id == line_item_id), None)
     if line_item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Line item not found.")
@@ -435,11 +386,11 @@ async def remove_deal_line_item(
         actor_id=actor_id,
         metadata={"deal_id": str(deal.id), "product_id": str(line_item.product_id)},
     )
-    await db.delete(line_item)
-    deal.line_items = [item for item in deal.line_items if item.id != line_item_id]
-    await _recalculate_deal_amount(deal, previous_sum=previous_sum)
+    deal.line_items.remove(line_item)  # delete-orphan removes the row
+    _recalculate_deal_amount(deal, previous_sum=previous_sum)
+    _touch(deal)
     await db.commit()
-    return await get_deal_or_404(db, deal.id, team_id=team_id, include_detail=True)
+    return await get_deal_or_404(db, deal.id, team_id=team_id)
 
 
 async def list_deal_stakeholders(
@@ -562,74 +513,7 @@ async def delete_deal_stakeholder(
     await db.commit()
 
 
-async def _validate_deal_payload(db: AsyncSession, payload: DealCreate, *, team_id: UUID) -> None:
-    """Validate deal relationships and required business rules."""
-    if payload.contact_id is None and payload.account_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="At least one of contact_id or account_id is required.",
-        )
-
-    team = await db.get(Team, team_id)
-    if team is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Team not found.",
-        )
-
-    stage = await db.get(DealStage, payload.stage_id)
-    if stage is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Stage not found.",
-        )
-    if stage.team_id != team_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Stage must belong to the same team as the deal.",
-        )
-
-    if payload.owner_user_id is not None:
-        owner = await db.get(User, payload.owner_user_id)
-        if owner is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Owner user not found.",
-            )
-        if owner.team_id != team_id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Owner must belong to the same team as the deal.",
-            )
-
-    if payload.contact_id is not None:
-        contact = await db.get(Contact, payload.contact_id)
-        if contact is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Contact not found.",
-            )
-        if contact.team_id != team_id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Contact must belong to the same team as the deal.",
-            )
-
-    if payload.account_id is not None:
-        account = await db.get(Account, payload.account_id)
-        if account is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Account not found.",
-            )
-        if account.team_id != team_id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Account must belong to the same team as the deal.",
-            )
-
-
-async def _recalculate_deal_amount(deal: Deal, *, previous_sum: Decimal) -> None:
+def _recalculate_deal_amount(deal: Deal, *, previous_sum: Decimal) -> None:
     """Keep deal amount aligned to line items unless a manual override already exists."""
     current_sum = _current_line_item_sum(deal.line_items)
     current_amount = _quantize(deal.amount) if deal.amount is not None else None
@@ -661,12 +545,7 @@ async def _validate_deal_stakeholder_payload(
             detail="Stakeholders are only available for account-linked deals.",
         )
 
-    contact = await db.get(Contact, contact_id)
-    if contact is None or contact.team_id != team_id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Contact not found.",
-        )
+    await require_in_team(db, Contact, contact_id, team_id=team_id)
 
 
 async def _get_stakeholder_by_contact(

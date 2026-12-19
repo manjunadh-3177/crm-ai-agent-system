@@ -30,8 +30,7 @@ coverage.xml
 
 # --- Node ---
 node_modules/
-frontend/dist/
-frontend/build/
+Frontend/dist/
 *.tsbuildinfo
 .eslintcache
 
@@ -46,9 +45,6 @@ Thumbs.db
 
 # --- Docker ---
 docker-compose.override.yml
-
-# --- Alembic ---
-alembic/versions/*.pyc
 
 # --- Logs ---
 *.log

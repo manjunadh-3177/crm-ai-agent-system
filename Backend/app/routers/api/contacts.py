@@ -2,75 +2,49 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Response, status
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, status
 
-from app.core.auth import AuthContext, get_auth_context
-from app.core.db import get_db
-from app.schemas.crm import (
-    BulkDeleteRequest,
-    BulkOperationResponse,
-    ContactCreate,
-    ContactRead,
-    ContactUpdate,
-)
-from app.services.contacts import create_contact, delete_contact, list_contacts, update_contact
-from app.services.import_export import bulk_delete_contacts
+from app.models import Contact
+from app.routers.deps import CurrentUser, Db
+from app.schemas.ai import ContactMemoryResponse
+from app.schemas.crm import BulkDeleteRequest, BulkOperationResponse, ContactCreate, ContactRead, ContactUpdate
+from app.services import contacts
+from app.services.lead_context import get_contact_memory
 
-router = APIRouter(tags=["contacts"])
+router = APIRouter(prefix="/contacts", tags=["contacts"])
 
 
-@router.get("/contacts", response_model=list[ContactRead])
-async def get_contacts(
-    db: AsyncSession = Depends(get_db),
-    auth: AuthContext = Depends(get_auth_context),
-) -> list[ContactRead]:
+@router.get("", response_model=list[ContactRead])
+async def get_contacts(db: Db, auth: CurrentUser) -> list[Contact]:
     """Return all contacts."""
-    return await list_contacts(db, team_id=auth.team_id)
+    return await contacts.list_contacts(db, team_id=auth.team_id)
 
 
-@router.post("/contacts", response_model=ContactRead, status_code=status.HTTP_201_CREATED)
-async def post_contact(
-    payload: ContactCreate,
-    db: AsyncSession = Depends(get_db),
-    auth: AuthContext = Depends(get_auth_context),
-) -> ContactRead:
-    """Create a contact."""
-    return await create_contact(db, payload, team_id=auth.team_id, actor_id=auth.user_id)
+@router.post("", response_model=ContactRead, status_code=status.HTTP_201_CREATED)
+async def post_contact(payload: ContactCreate, db: Db, auth: CurrentUser) -> Contact:
+    """Create a contact and start the lead workflow."""
+    return await contacts.create_contact(db, payload, team_id=auth.team_id, actor_id=auth.user_id)
 
 
-@router.patch("/contacts/{contact_id}", response_model=ContactRead)
-async def patch_contact(
-    contact_id: UUID,
-    payload: ContactUpdate,
-    db: AsyncSession = Depends(get_db),
-    auth: AuthContext = Depends(get_auth_context),
-) -> ContactRead:
-    """Update a contact."""
-    return await update_contact(db, contact_id, payload, team_id=auth.team_id)
+@router.post("/bulk-delete", response_model=BulkOperationResponse)
+async def post_bulk_delete(payload: BulkDeleteRequest, db: Db, auth: CurrentUser) -> BulkOperationResponse:
+    """Delete several contacts."""
+    return await contacts.bulk_delete_contacts(db, payload, team_id=auth.team_id, actor_id=auth.user_id)
 
 
-@router.delete("/contacts/{contact_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def remove_contact(
-    contact_id: UUID,
-    db: AsyncSession = Depends(get_db),
-    auth: AuthContext = Depends(get_auth_context),
-) -> Response:
+@router.patch("/{contact_id}", response_model=ContactRead)
+async def patch_contact(contact_id: UUID, payload: ContactUpdate, db: Db, auth: CurrentUser) -> Contact:
+    """Change a contact."""
+    return await contacts.update_contact(db, contact_id, payload, team_id=auth.team_id, actor_id=auth.user_id)
+
+
+@router.delete("/{contact_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_contact(contact_id: UUID, db: Db, auth: CurrentUser) -> None:
     """Delete a contact."""
-    await delete_contact(db, contact_id, team_id=auth.team_id)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    await contacts.delete_contact(db, contact_id, team_id=auth.team_id, actor_id=auth.user_id)
 
 
-@router.post("/contacts/bulk-delete", response_model=BulkOperationResponse)
-async def post_bulk_delete_contacts(
-    payload: BulkDeleteRequest,
-    db: AsyncSession = Depends(get_db),
-    auth: AuthContext = Depends(get_auth_context),
-) -> BulkOperationResponse:
-    """Delete multiple contacts for the active team."""
-    return await bulk_delete_contacts(
-        db,
-        payload,
-        team_id=auth.team_id,
-        actor_id=auth.user_id,
-    )
+@router.get("/{contact_id}/memory", response_model=ContactMemoryResponse)
+async def get_memory(contact_id: UUID, db: Db, auth: CurrentUser) -> ContactMemoryResponse:
+    """Return relationship facts derived from the contact's history."""
+    return await get_contact_memory(db, contact_id, team_id=auth.team_id)

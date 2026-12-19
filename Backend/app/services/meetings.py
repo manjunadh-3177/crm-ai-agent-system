@@ -1,27 +1,29 @@
-"""Meetings service layer."""
+"""Meeting service layer."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 from fastapi import HTTPException, status
 from icalendar import Calendar, Event
-from sqlalchemy import select
+from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models import Account, Contact, Deal, Meeting
+from app.events import emit_event
+from app.models import Meeting
 from app.schemas.crm import MeetingCreate, MeetingUpdate
 from app.services.audit import log_audit
-from app.services.notifications import create_notification
+from app.services.automations import run_trigger
+from app.services.deal_activity import record_deal_activity
+from app.services.lookups import require_links_in_team
 
 
-def _detail_options():
-    return (
-        selectinload(Meeting.contact),
-        selectinload(Meeting.deal),
-        selectinload(Meeting.account),
+def _detail_query() -> Select[Meeting]:
+    return select(Meeting).options(
+        selectinload(Meeting.contact), selectinload(Meeting.deal), selectinload(Meeting.account)
     )
 
 
@@ -32,42 +34,33 @@ async def list_meetings(
     status_filter: str | None = None,
     type_filter: str | None = None,
 ) -> list[Meeting]:
-    """Return meetings for a team."""
-    query = select(Meeting).options(*_detail_options()).where(Meeting.team_id == team_id)
-
+    """Return the team's meetings in date order."""
+    query = _detail_query().where(Meeting.team_id == team_id)
     if status_filter:
         query = query.where(Meeting.status == status_filter)
     if type_filter:
         query = query.where(Meeting.meeting_type == type_filter)
-
-    query = query.order_by(Meeting.starts_at)
-    result = await db.execute(query)
-    return list(result.scalars().all())
+    result = await db.execute(query.order_by(Meeting.starts_at))
+    return list(result.scalars())
 
 
 async def get_upcoming_meetings(db: AsyncSession, *, team_id: UUID, limit: int = 5) -> list[Meeting]:
-    """Return upcoming scheduled meetings."""
-    now = datetime.now(UTC)
-    query = (
-        select(Meeting)
-        .options(*_detail_options())
-        .where(
-            Meeting.team_id == team_id,
-            Meeting.status == "scheduled",
-            Meeting.ends_at > now,
-        )
+    """Return the next scheduled meetings, including one in progress."""
+    result = await db.execute(
+        _detail_query()
+        .where(Meeting.team_id == team_id, Meeting.status == "scheduled", Meeting.ends_at > datetime.now(UTC))
         .order_by(Meeting.starts_at)
         .limit(limit)
     )
-    result = await db.execute(query)
-    return list(result.scalars().all())
+    return list(result.scalars())
 
 
 async def get_meeting_or_404(db: AsyncSession, meeting_id: UUID, *, team_id: UUID) -> Meeting:
-    """Return a meeting or raise 404."""
-    query = select(Meeting).options(*_detail_options()).where(Meeting.id == meeting_id, Meeting.team_id == team_id)
-    result = await db.execute(query)
-    meeting = result.scalar_one_or_none()
+    meeting = await db.scalar(
+        _detail_query()
+        .where(Meeting.id == meeting_id, Meeting.team_id == team_id)
+        .execution_options(populate_existing=True)
+    )
     if meeting is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Meeting not found.")
     return meeting
@@ -79,39 +72,25 @@ async def create_meeting(
     *,
     team_id: UUID,
     actor_id: str | None = None,
+    actor_type: str = "user",
 ) -> Meeting:
-    """Create a new meeting."""
-    await _validate_meeting_payload(db, payload, team_id=team_id)
-
-    meeting = Meeting(team_id=team_id, **payload.model_dump())
+    """Schedule a meeting."""
+    _check_times(payload.starts_at, payload.ends_at)
+    await require_links_in_team(
+        db,
+        team_id=team_id,
+        contact_id=payload.contact_id,
+        deal_id=payload.deal_id,
+        account_id=payload.account_id,
+    )
+    meeting = Meeting(team_id=team_id, status="scheduled", **payload.model_dump())
     db.add(meeting)
     await db.flush()
-
-    await log_audit(
-        db,
-        action="meeting.created",
-        entity_type="meeting",
-        entity_id=str(meeting.id),
-        actor_type="user",
-        team_id=team_id,
-        actor_id=actor_id,
-        metadata={"title": meeting.title, "starts_at": meeting.starts_at.isoformat()},
-    )
-
-    # Notification for meeting today
-    if meeting.starts_at.date() == datetime.now(UTC).date():
-        await create_notification(
-            db,
-            team_id=team_id,
-            type="meeting.today",
-            title="Meeting Today",
-            message=f"You have a meeting scheduled for today: {meeting.title}",
-            entity_type="meeting",
-            entity_id=str(meeting.id),
-        )
-
+    await _audit(db, meeting, "meeting.created", actor_type=actor_type, actor_id=actor_id)
+    if actor_type == "user":
+        await record_deal_activity(db, team_id=team_id, deal_id=meeting.deal_id, contact_id=meeting.contact_id)
     await db.commit()
-
+    await _announce(meeting, "meeting.created")
     return await get_meeting_or_404(db, meeting.id, team_id=team_id)
 
 
@@ -123,189 +102,131 @@ async def update_meeting(
     team_id: UUID,
     actor_id: str | None = None,
 ) -> Meeting:
-    """Update an existing meeting."""
+    """Change a meeting."""
     meeting = await get_meeting_or_404(db, meeting_id, team_id=team_id)
-    data = payload.model_dump(exclude_unset=True)
-
-    merged = {
-        "title": meeting.title,
-        "description": meeting.description,
-        "starts_at": meeting.starts_at,
-        "ends_at": meeting.ends_at,
-        "timezone": meeting.timezone,
-        "location": meeting.location,
-        "meeting_type": meeting.meeting_type,
-        "reminder_minutes": meeting.reminder_minutes,
-        "contact_id": meeting.contact_id,
-        "deal_id": meeting.deal_id,
-        "account_id": meeting.account_id,
-    }
-    merged.update(data)
-
-    await _validate_meeting_payload(db, MeetingCreate(**merged), team_id=team_id)
-
-    for field, value in data.items():
-        setattr(meeting, field, value)
-
-    await log_audit(
+    changes = payload.model_dump(exclude_unset=True)
+    _check_times(changes.get("starts_at", meeting.starts_at), changes.get("ends_at", meeting.ends_at))
+    await require_links_in_team(
         db,
-        action="meeting.updated",
-        entity_type="meeting",
-        entity_id=str(meeting.id),
-        actor_type="user",
         team_id=team_id,
-        actor_id=actor_id,
-        metadata={"updated_fields": sorted(data.keys())},
+        contact_id=changes.get("contact_id"),
+        deal_id=changes.get("deal_id"),
+        account_id=changes.get("account_id"),
     )
+    for field, value in changes.items():
+        setattr(meeting, field, value)
+    await _audit(db, meeting, "meeting.updated", actor_id=actor_id, updated_fields=sorted(changes))
     await db.commit()
+    await _announce(meeting, "meeting.updated")
     return await get_meeting_or_404(db, meeting.id, team_id=team_id)
 
 
 async def mark_completed(
-    db: AsyncSession,
-    meeting_id: UUID,
-    *,
-    team_id: UUID,
-    actor_id: str | None = None,
+    db: AsyncSession, meeting_id: UUID, *, team_id: UUID, actor_id: str | None = None
 ) -> Meeting:
-    """Mark a meeting as completed."""
-    meeting = await get_meeting_or_404(db, meeting_id, team_id=team_id)
-    if meeting.status != "scheduled":
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only scheduled meetings can be completed.")
-
-    meeting.status = "completed"
-
-    await log_audit(
-        db,
-        action="meeting.completed",
-        entity_type="meeting",
-        entity_id=str(meeting.id),
-        actor_type="user",
-        team_id=team_id,
-        actor_id=actor_id,
-        metadata={},
+    """Mark a scheduled meeting as held."""
+    meeting = await _close(db, meeting_id, "completed", team_id=team_id, actor_id=actor_id)
+    await run_trigger(
+        team_id,
+        "meeting.completed",
+        {
+            "id": str(meeting.id),
+            "contact_id": str(meeting.contact_id) if meeting.contact_id else None,
+            "deal_id": str(meeting.deal_id) if meeting.deal_id else None,
+            "account_id": str(meeting.account_id) if meeting.account_id else None,
+        },
     )
-    await db.commit()
-
-    from app.services.automations import run_trigger
-    await run_trigger(db, "meeting.completed", {"id": str(meeting.id), "meeting_type": meeting.meeting_type, "status": meeting.status, "contact_id": str(meeting.contact_id) if meeting.contact_id else None, "deal_id": str(meeting.deal_id) if meeting.deal_id else None, "account_id": str(meeting.account_id) if meeting.account_id else None}, team_id)
-
     return meeting
 
 
 async def cancel_meeting(
-    db: AsyncSession,
-    meeting_id: UUID,
-    *,
-    team_id: UUID,
-    actor_id: str | None = None,
+    db: AsyncSession, meeting_id: UUID, *, team_id: UUID, actor_id: str | None = None
 ) -> Meeting:
     """Cancel a scheduled meeting."""
+    return await _close(db, meeting_id, "cancelled", team_id=team_id, actor_id=actor_id)
+
+
+async def _close(
+    db: AsyncSession, meeting_id: UUID, new_status: str, *, team_id: UUID, actor_id: str | None
+) -> Meeting:
     meeting = await get_meeting_or_404(db, meeting_id, team_id=team_id)
     if meeting.status != "scheduled":
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only scheduled meetings can be cancelled.")
-
-    meeting.status = "cancelled"
-
-    await log_audit(
-        db,
-        action="meeting.cancelled",
-        entity_type="meeting",
-        entity_id=str(meeting.id),
-        actor_type="user",
-        team_id=team_id,
-        actor_id=actor_id,
-        metadata={},
-    )
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"This meeting is already {meeting.status}.")
+    meeting.status = new_status
+    await _audit(db, meeting, f"meeting.{new_status}", actor_id=actor_id)
+    if new_status == "completed":
+        await record_deal_activity(db, team_id=team_id, deal_id=meeting.deal_id, contact_id=meeting.contact_id)
     await db.commit()
+    await _announce(meeting, f"meeting.{new_status}")
     return meeting
 
 
 async def delete_meeting(
-    db: AsyncSession,
-    meeting_id: UUID,
-    *,
-    team_id: UUID,
-    actor_id: str | None = None,
+    db: AsyncSession, meeting_id: UUID, *, team_id: UUID, actor_id: str | None = None
 ) -> None:
     """Delete a meeting."""
     meeting = await get_meeting_or_404(db, meeting_id, team_id=team_id)
-
-    await log_audit(
-        db,
-        action="meeting.deleted",
-        entity_type="meeting",
-        entity_id=str(meeting.id),
-        actor_type="user",
-        team_id=team_id,
-        actor_id=actor_id,
-        metadata={"title": meeting.title},
-    )
+    await _audit(db, meeting, "meeting.deleted", actor_id=actor_id)
     await db.delete(meeting)
     await db.commit()
+    await _announce(meeting, "meeting.deleted")
 
 
-async def generate_ics(
-    db: AsyncSession,
-    meeting_id: UUID,
-    *,
-    team_id: UUID,
-    actor_id: str | None = None,
-) -> str:
-    """Generate an ICS file content for a meeting."""
+async def generate_ics(db: AsyncSession, meeting_id: UUID, *, team_id: UUID) -> bytes:
+    """Return the meeting as an iCalendar file."""
     meeting = await get_meeting_or_404(db, meeting_id, team_id=team_id)
-
-    cal = Calendar()
-    cal.add('prodid', '-//Acufy CRM//Calendar Hub//EN')
-    cal.add('version', '2.0')
-
     event = Event()
-    event.add('summary', meeting.title)
-    event.add('dtstart', meeting.starts_at)
-    event.add('dtend', meeting.ends_at)
-    event.add('dtstamp', datetime.now(UTC))
-
+    event.add("uid", f"{meeting.id}@acufy-crm")
+    event.add("summary", meeting.title)
+    event.add("dtstart", meeting.starts_at.astimezone(UTC))
+    event.add("dtend", meeting.ends_at.astimezone(UTC))
+    event.add("dtstamp", datetime.now(UTC))
+    event.add("status", "CANCELLED" if meeting.status == "cancelled" else "CONFIRMED")
     if meeting.description:
-        event.add('description', meeting.description)
+        event.add("description", meeting.description)
     if meeting.location:
-        event.add('location', meeting.location)
+        event.add("location", meeting.location)
 
-    cal.add_component(event)
-
-    await log_audit(
-        db,
-        action="meeting.exported",
-        entity_type="meeting",
-        entity_id=str(meeting.id),
-        actor_type="user",
-        team_id=team_id,
-        actor_id=actor_id,
-        metadata={},
-    )
-    await db.commit()
-
-    return cal.to_ical().decode('utf-8')
+    calendar = Calendar()
+    calendar.add("prodid", "-//Acufy CRM//Calendar//EN")
+    calendar.add("version", "2.0")
+    calendar.add_component(event)
+    return calendar.to_ical()
 
 
-async def _validate_meeting_payload(db: AsyncSession, payload: MeetingCreate, *, team_id: UUID) -> None:
-    """Validate meeting payload data."""
-    if payload.ends_at <= payload.starts_at:
+def _check_times(starts_at: datetime, ends_at: datetime) -> None:
+    if ends_at <= starts_at:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="ends_at must be strictly after starts_at.",
+            status_code=status.HTTP_400_BAD_REQUEST, detail="The meeting must end after it starts."
         )
 
-    if payload.contact_id is not None:
-        contact = await db.get(Contact, payload.contact_id)
-        if contact is None or contact.team_id != team_id:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found.")
 
-    if payload.deal_id is not None:
-        deal = await db.get(Deal, payload.deal_id)
-        if deal is None or deal.team_id != team_id:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Deal not found.")
+async def _announce(meeting: Meeting, name: str) -> None:
+    await emit_event(name, {"id": str(meeting.id), "team_id": str(meeting.team_id)})
 
-    if payload.account_id is not None:
-        account = await db.get(Account, payload.account_id)
-        if account is None or account.team_id != team_id:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found.")
+
+async def _audit(
+    db: AsyncSession,
+    meeting: Meeting,
+    action: str,
+    *,
+    actor_type: str = "user",
+    actor_id: str | None = None,
+    **metadata: Any,
+) -> None:
+    await log_audit(
+        db,
+        action=action,
+        entity_type="meeting",
+        entity_id=str(meeting.id),
+        actor_type=actor_type,
+        actor_id=actor_id,
+        team_id=meeting.team_id,
+        metadata={
+            "title": meeting.title,
+            "starts_at": meeting.starts_at.isoformat(),
+            "deal_id": str(meeting.deal_id) if meeting.deal_id else None,
+            "contact_id": str(meeting.contact_id) if meeting.contact_id else None,
+            **metadata,
+        },
+    )

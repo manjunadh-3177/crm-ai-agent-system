@@ -1,76 +1,49 @@
 """Health check endpoints."""
 
-from fastapi import APIRouter, Depends, status
-from fastapi.responses import JSONResponse
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Response, status
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.llm import get_ai_health
-from app.core.db import get_db, get_table_names
-from app.events import check_redis_connection, get_registered_events
+from app.core.db import engine
+from app.events import check_redis_connection
 
-router = APIRouter(tags=["health"])
+router = APIRouter(tags=["health"], prefix="/health")
 
 
-@router.get("/health")
+async def _database_is_reachable() -> bool:
+    try:
+        async with engine.connect() as connection:
+            await connection.execute(text("SELECT 1"))
+    except Exception:
+        return False
+    return True
+
+
+@router.get("")
 async def health_check() -> dict[str, str]:
-    """Return basic service health status."""
+    """Liveness: the process is up. Does not touch any dependency."""
     return {"status": "ok"}
 
 
-@router.get("/health/db", response_model=None)
-async def database_health_check(
-    db: AsyncSession = Depends(get_db),
-) -> dict[str, str] | JSONResponse:
-    """Return database connectivity status."""
-    try:
-        await db.execute(text("SELECT 1"))
-    except SQLAlchemyError:
-        return JSONResponse(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            content={"status": "error", "database": "unavailable"},
-        )
-
-    return {"status": "ok", "database": "connected"}
-
-
-@router.get("/health/tables", response_model=None)
-async def database_tables_health() -> dict[str, list[str]] | JSONResponse:
-    """Return the list of tables currently created in the database."""
-    try:
-        tables = await get_table_names()
-    except SQLAlchemyError:
-        return JSONResponse(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            content={"status": "error", "tables": []},
-        )
-
-    return {"status": "ok", "tables": tables}
-
-
-@router.get("/health/events")
-async def events_health() -> dict[str, str | list[str]]:
-    """Return registered event names."""
+@router.get("/ready")
+async def readiness_check(response: Response) -> dict[str, Any]:
+    """Readiness: the database is required; Redis is optional because jobs can run in-process."""
+    database = await _database_is_reachable()
+    redis = await check_redis_connection()
+    if not database:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     return {
-        "status": "ok",
-        "registered_events": get_registered_events(),
+        "status": "ok" if database else "error",
+        "database": "connected" if database else "unavailable",
+        "redis": "connected" if redis else "unavailable",
     }
 
 
-@router.get("/health/redis", response_model=None)
-async def redis_health() -> dict[str, str] | JSONResponse:
-    """Return Redis connectivity status."""
-    if await check_redis_connection():
-        return {"status": "ok", "redis": "connected"}
-
-    return JSONResponse(
-        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        content={"status": "error", "redis": "unavailable"},
-    )
-
-
-@router.get("/health/ai")
+@router.get("/ai")
 async def ai_health() -> dict[str, str]:
     """Return configured AI provider information."""
     return get_ai_health()

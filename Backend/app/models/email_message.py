@@ -1,5 +1,8 @@
 """Email Message model for tracking sent/failed emails."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import ForeignKey, String, Text
@@ -8,6 +11,10 @@ from sqlalchemy.types import Uuid
 
 from app.core.db import Base
 from app.models.mixins import CreatedAtMixin, UUIDPrimaryKeyMixin
+
+if TYPE_CHECKING:
+    from app.models.contact import Contact
+    from app.models.deal import Deal
 
 
 class EmailMessage(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
@@ -49,6 +56,5 @@ class EmailMessage(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # Relationships
-    team: Mapped["Team"] = relationship("Team")
-    contact: Mapped["Contact | None"] = relationship("Contact")
-    deal: Mapped["Deal | None"] = relationship("Deal")
+    contact: Mapped[Contact | None] = relationship("Contact")
+    deal: Mapped[Deal | None] = relationship("Deal")
